@@ -22,6 +22,8 @@ Steps (each can be switched off via its parameter):
   9. flip_x      mirror left-right, ONE domain only ("sim" or "exp"), so both have the same
                  orientation. Last step, so background template and crop still use each
                  domain's original orientation. Labels are not changed.
+ 10. flip_y      same, mirror up-down (--flip-y). Only added to the params / cache name when
+                 set, so existing caches keep their names and stay valid.
 
 Usage (from repo root):
   python src/preprocess.py [--blur 1 --dark-cut 0.15 ...]       # convert + report
@@ -113,6 +115,8 @@ def preprocess(X, p=DEFAULTS, background=None, sim=False):
 
     if p.get("flip_x") == ("sim" if sim else "exp"):
         X = X[:, :, ::-1]
+    if p.get("flip_y") == ("sim" if sim else "exp"):
+        X = X[:, ::-1, :]
 
     return X.astype(np.float32)
 
@@ -139,7 +143,7 @@ def run_name(p):
         f"mr{f(p.get('min_range', 1e-3))}",
         f"dc{f(p['dark_cut'])}" if p.get("dark_cut") else "dc-off",
         f"fx{p['flip_x']}" if p.get("flip_x") else "fx-off",
-    ])
+    ] + ([f"fy{p['flip_y']}"] if p.get("flip_y") else []))
 
 
 def cache_dir(cache_root, p):
@@ -293,6 +297,7 @@ def main():
     ap.add_argument("--min-range", type=float, default=DEFAULTS["min_range"])
     ap.add_argument("--dark-cut", type=float, default=-1, help="soft threshold after scaling (e.g. 0.15), -1 = off")
     ap.add_argument("--flip-x", choices=["off", "sim", "exp"], default="off", help="mirror one domain left-right")
+    ap.add_argument("--flip-y", choices=["off", "sim", "exp"], default="off", help="mirror one domain up-down")
     a = ap.parse_args()
 
     p = dict(DEFAULTS)
@@ -306,6 +311,8 @@ def main():
         dark_cut=None if a.dark_cut <= 0 else a.dark_cut,
         flip_x=None if a.flip_x == "off" else a.flip_x,
     )
+    if a.flip_y != "off":           # only when set, so names/params of existing caches are unchanged
+        p["flip_y"] = a.flip_y
     name = run_name(p)
     cdir = cache_dir(a.out_dir, p)
     dst_exp, dst_sim = output_paths(a.out_dir, p)
