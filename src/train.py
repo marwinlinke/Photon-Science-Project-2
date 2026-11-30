@@ -25,6 +25,8 @@ import torch.nn as nn
 
 import train_log as log
 from dataset import load, split_info
+import adversarial
+from functools import partial
 
 BATCH_SIZE = 256
 EVAL_BATCH_SIZE = 1024
@@ -52,6 +54,7 @@ def parse_args():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--final", action="store_true", help="also evaluate exp_test (do this once, at the end)")
     ap.add_argument("--limit", type=int, default=0, help="use only N sim images for training and validation")
+    ap.add_argument("--lambda-max", type=float, default=0.1, help="DANN only: peak GRL coefficient")
     return ap.parse_args()
 
 
@@ -157,6 +160,16 @@ def main():
     norm = (y_train.mean(0), y_train.std(0))          # sim_train only
     n_params = sum(p.numel() for p in model.parameters())
 
+    is_adversarial = hasattr(model, "domain_classifier")
+    if is_adversarial:
+        epoch_fn = partial(
+            adversarial.train_epoch,
+            batches=batches, batch_size=BATCH_SIZE, autocast=AUTOCAST, lambda_max=a.lambda_max,
+            exp_batches=lambda: batches(Xe, Ye, adapt, BATCH_SIZE, shuffle=True),
+        )
+    else:
+        epoch_fn = train_epoch
+
     run = log.new_run(RUNS_DIR, a.model, a.name)
     log.write_config(run, {
         "args": vars(a), "batch_size": BATCH_SIZE, "weight_decay": WEIGHT_DECAY,
@@ -178,7 +191,7 @@ def main():
     best, best_ep, rows = float("inf"), 0, []
     for ep in range(1, a.epochs + 1):
         t0 = time.time()
-        train_loss = train_epoch(model, opt, sched, loss_fn, Xs, Ys, train, norm)
+        train_loss = epoch_fn(model, opt, sched, loss_fn, Xs, Ys, train, norm)
         mt = log.metrics(predict(model, Xs, Ys, train_eval, norm), y_train_eval)
         mv = log.metrics(predict(model, Xs, Ys, val, norm), y_val)
         me = log.metrics(predict(model, Xe, Ye, adapt, norm), y_adapt)
