@@ -63,6 +63,7 @@ def _(LABELS, Path, csv, json, reload, runs_dir):
         out = {
             "run": name,
             "model": a["model"],
+            "dann": a.get("lambda_max", "") if a.get("dann") else "",
             "name": a.get("name", ""),
             "data": data_name(a["cache"]),
             "epochs": a["epochs"],

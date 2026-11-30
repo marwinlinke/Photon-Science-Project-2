@@ -4,7 +4,8 @@ Run folder runs/<date-time>_<model>[_<name>]/:
     config.json   all settings: arguments, constants, cache, split (incl. hash), model CONFIG
     model.txt     the model as built, layer by layer
     log.csv       one row per epoch: train_loss_std (running, standardized units), train_* (fixed
-                  sample of sim_train, evaluated like sim_val -> directly comparable), val_*, exp_*, lr
+                  sample of sim_train, evaluated like sim_val -> directly comparable), val_*, exp_*,
+                  with --dann also domain_loss, disc_acc (balanced) and lambda, then lr, seconds
     loss.png      MSE over epochs (mean, X, Y, Z) for train / sim_val / exp_adapt, updated every epoch
     best.pt       best checkpoint (lowest sim_val MSE), saved by train.py
     metrics.json  best/last epoch; final R² / MAE / MSE per split incl. AdaBN, each with a
@@ -53,12 +54,14 @@ def write_config(run, config, model):
     (run / "model.txt").write_text(str(model))
 
 
-def epoch_row(ep, train_loss, mt, mv, me, lr, seconds):
-    """One log.csv row from the metrics of train sample / sim_val / exp_adapt."""
+def epoch_row(ep, train_loss, mt, mv, me, lr, seconds, extra=None):
+    """One log.csv row from the metrics of train sample / sim_val / exp_adapt.
+    extra: further training values (DANN: domain_loss, disc_acc, lambda)."""
     return {"epoch": ep, "train_loss_std": train_loss,
             **{f"train_{k}": v for k, v in mt.items()},
             **{f"val_{k}": v for k, v in mv.items()},
             **{f"exp_{k}": v for k, v in me.items()},
+            **(extra or {}),
             "lr": lr, "seconds": seconds}
 
 
@@ -72,7 +75,8 @@ def log_epoch(run, rows, best_ep, is_best):
     print(f"ep {r['epoch']:3d} | train MSE {r['train_MSE']:.5f} | val MSE {r['val_MSE']:.5f} "
           f"R² {r['val_R2_X']:.3f}/{r['val_R2_Y']:.3f}/{r['val_R2_Z']:.3f} | "
           f"exp R² {r['exp_R2_X']:.3f}/{r['exp_R2_Y']:.3f}/{r['exp_R2_Z']:.3f} | "
-          f"{r['seconds']:.0f}s{' *' if is_best else ''}")
+          + (f"dom {r['domain_loss']:.3f} acc {r['disc_acc']:.2f} λ {r['lambda']:.2f} | " if "domain_loss" in r else "")
+          + f"{r['seconds']:.0f}s{' *' if is_best else ''}")
 
 
 def save_split(run, name, idx, true, pred):

@@ -25,7 +25,7 @@ ap.add_argument("--exp", default="data/original_103k_norm16bin/exp.h5")
 ap.add_argument("--sim", default="data/original_103k_norm16bin/sim.h5")
 ap.add_argument("--output", default="samples/exp_vs_sim.mp4")
 ap.add_argument("--fps", type=int, default=15)
-ap.add_argument("--scale", type=int, default=3, help="pixel upscaling of the 128x128 images")
+ap.add_argument("--scale", type=int, default=3, help="pixel upscaling of the 128x128 imag es")
 ap.add_argument("--crf", type=int, default=28,
                 help="H.264 quality: higher = smaller file (28 ≈ 24 MB for all 1621 frames)")
 ap.add_argument("--cmap", default="inferno")

@@ -6,6 +6,8 @@
     python src/train.py --cache data/cache/<settings> --final                    # + exp_test, once at the end
 
 --model <name> imports src/models/<name>.py and calls its build().
+--dann wraps the model for domain-adversarial training (Task 4, see adversarial.py):
+    python src/train.py --cache data/cache/<settings> --model cnn_coord --dann --lambda-max 0.3
 The best checkpoint is chosen on sim_val only. exp_test is evaluated only with --final.
 Targets are standardized with the sim_train mean/std (each of X, Y, Z gets the same weight in the
 loss); predictions are converted back, so all metrics and CSVs are in the original label units.
@@ -15,6 +17,7 @@ Everything that is written / plotted / printed (run folder contents) is in train
 """
 import argparse
 import contextlib
+from functools import partial
 import copy
 import importlib
 import time
@@ -23,10 +26,9 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
+import adversarial
 import train_log as log
 from dataset import load, split_info
-import adversarial
-from functools import partial
 
 BATCH_SIZE = 256
 EVAL_BATCH_SIZE = 1024
@@ -54,7 +56,8 @@ def parse_args():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--final", action="store_true", help="also evaluate exp_test (do this once, at the end)")
     ap.add_argument("--limit", type=int, default=0, help="use only N sim images for training and validation")
-    ap.add_argument("--lambda-max", type=float, default=0.1, help="DANN only: peak GRL coefficient")
+    ap.add_argument("--dann", action="store_true", help="domain-adversarial training around the model")
+    ap.add_argument("--lambda-max", type=float, default=0.1, help="with --dann: peak GRL coefficient (0 = control)")
     return ap.parse_args()
 
 
@@ -152,6 +155,12 @@ def main():
     # ---- model, optimiser, target standardization
     module = importlib.import_module(f"models.{a.model}")
     model = module.build().to(DEVICE)
+    dann = None
+    if a.dann:   # wrap: feature extractor = model.features, regressor = model.head, + discriminator
+        feat_dim = adversarial.feature_dim(model, (1, *Xs.shape[1:]), DEVICE)
+        model = adversarial.DANN(model, feat_dim).to(DEVICE)
+        dann = {"lambda_max": a.lambda_max, "feature_dim": feat_dim, "discriminator_hidden": adversarial.DISC_HIDDEN,
+                "discriminator_params": sum(p.numel() for p in model.discriminator.parameters())}
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=WEIGHT_DECAY)
     steps_per_epoch = (len(train) + BATCH_SIZE - 1) // BATCH_SIZE
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.epochs * steps_per_epoch)
@@ -160,8 +169,7 @@ def main():
     norm = (y_train.mean(0), y_train.std(0))          # sim_train only
     n_params = sum(p.numel() for p in model.parameters())
 
-    is_adversarial = hasattr(model, "domain_classifier")
-    if is_adversarial:
+    if a.dann:
         epoch_fn = partial(
             adversarial.train_epoch,
             batches=batches, batch_size=BATCH_SIZE, autocast=AUTOCAST, lambda_max=a.lambda_max,
@@ -170,7 +178,7 @@ def main():
     else:
         epoch_fn = train_epoch
 
-    run = log.new_run(RUNS_DIR, a.model, a.name)
+    run = log.new_run(RUNS_DIR, a.model + ("_dann" if a.dann else ""), a.name)
     log.write_config(run, {
         "args": vars(a), "batch_size": BATCH_SIZE, "weight_decay": WEIGHT_DECAY,
         "optimizer": "AdamW + OneCycleLR", "loss": "MSE", "device": str(DEVICE),
@@ -178,12 +186,14 @@ def main():
         "params": n_params,
         "target_norm": {"mean": norm[0].tolist(), "std": norm[1].tolist(), "labels": log.LABELS},
         "data_placement": placement,
+        "dann": dann,                                    # None without --dann
         "model_config": getattr(module, "CONFIG", {}),   # sizes from the model file, {} if it has none
         "split": split_info(),
         "split_sizes": {"sim_train": len(train), "sim_val": len(val),
                         "exp_adapt": len(adapt), "exp_test": len(s["exp_test"])},
     }, model)
-    print(f"model {a.model}: {n_params / 1e6:.2f}M params on {DEVICE} -> {run}")
+    print(f"model {a.model}{' + DANN (lambda_max ' + str(a.lambda_max) + ')' if a.dann else ''}: "
+          f"{n_params / 1e6:.2f}M params on {DEVICE} -> {run}")
 
     # ---- training: best checkpoint on sim_val
     train_eval = train[torch.randperm(len(train), generator=torch.Generator().manual_seed(0))[:TRAIN_EVAL_SIZE]]
@@ -191,7 +201,9 @@ def main():
     best, best_ep, rows = float("inf"), 0, []
     for ep in range(1, a.epochs + 1):
         t0 = time.time()
-        train_loss = epoch_fn(model, opt, sched, loss_fn, Xs, Ys, train, norm)
+        out = epoch_fn(model, opt, sched, loss_fn, Xs, Ys, train, norm)
+        extra = out if isinstance(out, dict) else {"train_loss_std": out}   # DANN: + domain_loss, disc_acc, lambda
+        train_loss = extra.pop("train_loss_std")
         mt = log.metrics(predict(model, Xs, Ys, train_eval, norm), y_train_eval)
         mv = log.metrics(predict(model, Xs, Ys, val, norm), y_val)
         me = log.metrics(predict(model, Xe, Ye, adapt, norm), y_adapt)
@@ -200,7 +212,7 @@ def main():
         if is_best:
             best, best_ep = mv["MSE"], ep
             torch.save(model.state_dict(), run / "best.pt")
-        rows.append(log.epoch_row(ep, train_loss, mt, mv, me, sched.get_last_lr()[0], time.time() - t0))
+        rows.append(log.epoch_row(ep, train_loss, mt, mv, me, sched.get_last_lr()[0], time.time() - t0, extra))
         log.log_epoch(run, rows, best_ep, is_best)
 
     # ---- final evaluation with the best checkpoint

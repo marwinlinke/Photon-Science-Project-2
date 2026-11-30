@@ -74,6 +74,13 @@ python src/train.py --cache data/cache/<settings> --final                  # + e
   | `fc` | all pixels, fully connected 2048-1024-256 (best model of Project 1) | 36M |
   | `fc_profiles` | mean per row and per column (H + W values), same fully connected layers | 2.9M |
   | `cnn_coord` | image + x/y coordinate maps (CoordConv), 4 conv blocks, flattened 8×8 grid + MLP; keeps position information | 1.1M |
+  | `cnn_groupnorm` | small CNN with GroupNorm, pooled to 2×2 + MLP (the former DANN network) | 0.2M |
+
+- `--dann [--lambda-max 0.3]` (Task 4): domain-adversarial training around any of these models
+  (`src/adversarial.py`): feature extractor = `features()`, regressor = `head`, plus a domain
+  discriminator behind a gradient reversal layer, trained on `exp_adapt` images (labels unused).
+  Runs are named `<model>_dann`; `log.csv` gets `domain_loss`, `disc_acc` and `lambda` per epoch
+  (domain_loss ≈ 0.69 / disc_acc ≈ 0.5 = domains not separable). `--lambda-max 0` = control run.
 - Loss: MSE on standardized targets (sim_train mean/std); all metrics are in label units.
 - The best checkpoint is chosen on `sim_val` only. The experiment is evaluated after every epoch
   (`exp_adapt`) for monitoring, and once more with AdaBN (BatchNorm statistics re-estimated on
