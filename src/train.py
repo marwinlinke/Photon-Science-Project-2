@@ -160,8 +160,12 @@ def main():
         feat_dim = adversarial.feature_dim(model, (1, *Xs.shape[1:]), DEVICE)
         model = adversarial.DANN(model, feat_dim).to(DEVICE)
         dann = {"lambda_max": a.lambda_max, "feature_dim": feat_dim, "discriminator_hidden": adversarial.DISC_HIDDEN,
-                "discriminator_params": sum(p.numel() for p in model.discriminator.parameters())}
-    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=WEIGHT_DECAY)
+                "discriminator_params": sum(p.numel() for p in model.discriminator.parameters()),
+                "discriminator": "LayerNorm -> Linear -> LeakyReLU(0.2) -> Linear",
+                "discriminator_optimizer": f"Adam, constant lr {adversarial.DISC_LR}, no weight decay",
+                "clip_norm": adversarial.CLIP_NORM}
+    # base model: AdamW + OneCycle (as without DANN); the discriminator gets its own optimizer below
+    opt = torch.optim.AdamW((model.base if a.dann else model).parameters(), lr=a.lr, weight_decay=WEIGHT_DECAY)
     steps_per_epoch = (len(train) + BATCH_SIZE - 1) // BATCH_SIZE
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.epochs * steps_per_epoch)
     loss_fn = nn.MSELoss()
@@ -172,6 +176,7 @@ def main():
     if a.dann:
         epoch_fn = partial(
             adversarial.train_epoch,
+            opt_d=torch.optim.Adam(model.discriminator.parameters(), lr=adversarial.DISC_LR),
             batches=batches, batch_size=BATCH_SIZE, autocast=AUTOCAST, lambda_max=a.lambda_max,
             exp_batches=lambda: batches(Xe, Ye, adapt, BATCH_SIZE, shuffle=True),
         )

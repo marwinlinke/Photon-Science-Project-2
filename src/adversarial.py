@@ -16,6 +16,15 @@ One training step (per simulation batch):
     lambda, which ramps from 0 to lambda_max over training (Ganin & Lempitsky, 2015).
 The labels of the experiment are never used. --lambda-max 0 gives the same training loop without the
 adversarial effect on the features (control run).
+
+Keeping the discriminator alive (without these it collapsed to chance level after a few epochs:
+all ReLU units dead during the learning-rate warm-up, then no gradient to recover):
+  1. LeakyReLU instead of ReLU: a unit always passes some gradient, so it cannot die completely;
+  2. LayerNorm on the features before the discriminator: stable inputs while the features change scale
+     (only inside the discriminator, the regressor sees the features unchanged);
+  3. its own optimizer: Adam with a constant learning rate (DISC_LR), no OneCycle, no weight decay;
+     the base model keeps AdamW + OneCycle from train.py;
+  4. gradient clipping (CLIP_NORM) for the base model and the discriminator, each separately.
 """
 import math
 
@@ -24,6 +33,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 DISC_HIDDEN = 128
+DISC_LR = 1e-3      # constant learning rate of the discriminator's own Adam optimizer
+CLIP_NORM = 5.0     # max. gradient norm per step (base model and discriminator separately)
 
 
 class _GradReverse(torch.autograd.Function):
@@ -56,7 +67,8 @@ class DANN(nn.Module):
         super().__init__()
         self.base = base
         self.grl = GRL()
-        self.discriminator = nn.Sequential(nn.Linear(feat_dim, hidden), nn.ReLU(), nn.Linear(hidden, 1))
+        self.discriminator = nn.Sequential(nn.LayerNorm(feat_dim), nn.Linear(feat_dim, hidden),
+                                           nn.LeakyReLU(0.2), nn.Linear(hidden, 1))
 
     def features(self, x):
         return self.base.features(x)
@@ -91,11 +103,13 @@ def _endless(factory):
 
 
 def train_epoch(model, opt, sched, loss_fn, X, Y, idx, norm, *,
-                batches, exp_batches, batch_size, autocast, lambda_max):
-    """One pass over the simulation training images. Returns the epoch means for log.csv:
-    train_loss_std (regression, standardized units), domain_loss, disc_acc and the last lambda."""
+                opt_d, batches, exp_batches, batch_size, autocast, lambda_max):
+    """One pass over the simulation training images. opt/sched: base model (AdamW + OneCycle),
+    opt_d: discriminator (constant learning rate). Returns the epoch means for log.csv:
+    train_loss_std (regression, standardized units), domain_loss, disc_acc, disc_grad_norm
+    (before clipping) and the last lambda."""
     model.train()
-    sums = {"task": 0.0, "domain": 0.0, "acc": 0.0}
+    sums = {"task": 0.0, "domain": 0.0, "acc": 0.0, "gnorm": 0.0}
     n_sim = n_steps = 0
     lambd = 0.0
     for (x_sim, y_sim), (x_exp, _) in zip(batches(X, Y, idx, batch_size, shuffle=True), _endless(exp_batches)):
@@ -114,16 +128,21 @@ def train_epoch(model, opt, sched, loss_fn, X, Y, idx, norm, *,
         loss = task_loss + domain_loss
 
         opt.zero_grad()
+        opt_d.zero_grad()
         loss.backward()
+        nn.utils.clip_grad_norm_(model.base.parameters(), CLIP_NORM)
+        gnorm = nn.utils.clip_grad_norm_(model.discriminator.parameters(), CLIP_NORM)
         opt.step()
-        sched.step()
+        opt_d.step()
+        sched.step()                  # base model only; the discriminator's learning rate stays constant
 
         with torch.no_grad():   # balanced accuracy: mean of the per-domain accuracies
             acc = 0.5 * ((d[:n] < 0).float().mean() + (d[n:] > 0).float().mean())
         sums["task"] += task_loss.item() * n
         sums["domain"] += domain_loss.item()
         sums["acc"] += acc.item()
+        sums["gnorm"] += gnorm.item()
         n_sim += n
         n_steps += 1
     return {"train_loss_std": sums["task"] / n_sim, "domain_loss": sums["domain"] / n_steps,
-            "disc_acc": sums["acc"] / n_steps, "lambda": lambd}
+            "disc_acc": sums["acc"] / n_steps, "disc_grad_norm": sums["gnorm"] / n_steps, "lambda": lambd}

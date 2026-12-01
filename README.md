@@ -81,6 +81,9 @@ python src/train.py --cache data/cache/<settings> --final                  # + e
   discriminator behind a gradient reversal layer, trained on `exp_adapt` images (labels unused).
   Runs are named `<model>_dann`; `log.csv` gets `domain_loss`, `disc_acc` and `lambda` per epoch
   (domain_loss ≈ 0.69 / disc_acc ≈ 0.5 = domains not separable). `--lambda-max 0` = control run.
+  The discriminator (LayerNorm → Linear → LeakyReLU → Linear) has its own Adam optimizer with a
+  constant learning rate; gradients are clipped. `disc_acc` should stay clearly above 0.5 while
+  lambda is small and only drop slowly as lambda rises; a sudden drop to 0.5 means it collapsed.
 - Loss: MSE on standardized targets (sim_train mean/std); all metrics are in label units.
 - The best checkpoint is chosen on `sim_val` only. The experiment is evaluated after every epoch
   (`exp_adapt`) for monitoring, and once more with AdaBN (BatchNorm statistics re-estimated on
