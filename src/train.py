@@ -6,6 +6,14 @@
     python src/train.py --cache data/cache/<settings> --final                    # + exp_test, once at the end
 
 --model <name> imports src/models/<name>.py and calls its build().
+--dann wraps the model for domain-adversarial training (Task 4, see adversarial.py):
+    python src/train.py --cache data/cache/<settings> --model cnn_coord --dann --lambda-max 0.3
+--targets Z trains (loss) and evaluates only the given labels, e.g. Z alone; the model still has 3
+outputs, the others get no gradient and are not reported.
+--xy-input true|zero gives the model the labels X, Y as extra input (late fusion, see XYInput):
+    python src/train.py --cache data/cache/<settings> --model cnn_coord --targets Z --xy-input true
+  true = the true X, Y (oracle, also at evaluation: "how good is Z if X, Y were known"),
+  zero = zeros in the same place (control with the identical network).
 The best checkpoint is chosen on sim_val only. exp_test is evaluated only with --final.
 Targets are standardized with the sim_train mean/std (each of X, Y, Z gets the same weight in the
 loss); predictions are converted back, so all metrics and CSVs are in the original label units.
@@ -15,6 +23,7 @@ Everything that is written / plotted / printed (run folder contents) is in train
 """
 import argparse
 import contextlib
+from functools import partial
 import copy
 import importlib
 import time
@@ -23,10 +32,9 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
+import adversarial
 import train_log as log
 from dataset import load, split_info
-import adversarial
-from functools import partial
 
 BATCH_SIZE = 256
 EVAL_BATCH_SIZE = 1024
@@ -54,8 +62,19 @@ def parse_args():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--final", action="store_true", help="also evaluate exp_test (do this once, at the end)")
     ap.add_argument("--limit", type=int, default=0, help="use only N sim images for training and validation")
-    ap.add_argument("--lambda-max", type=float, default=0.1, help="DANN only: peak GRL coefficient")
-    return ap.parse_args()
+    ap.add_argument("--dann", action="store_true", help="domain-adversarial training around the model")
+    ap.add_argument("--lambda-max", type=float, default=0.1, help="with --dann: peak GRL coefficient (0 = control)")
+    ap.add_argument("--targets", default="XYZ", help="labels used in the loss and the metrics, e.g. Z or XY")
+    ap.add_argument("--xy-input", choices=["none", "zero", "true"], default="none",
+                    help="X, Y as extra input before the head: true labels (oracle) or zeros (control)")
+    a = ap.parse_args()
+    a.targets = a.targets.upper()
+    if not a.targets or any(c not in log.LABELS for c in a.targets) or len(set(a.targets)) != len(a.targets):
+        ap.error(f"--targets must be distinct letters of {log.LABELS}, not {a.targets!r}")
+    a.targets = "".join(c for c in log.LABELS if c in a.targets)   # always in X, Y, Z order
+    if a.dann and a.xy_input != "none":
+        ap.error("--xy-input cannot be combined with --dann")
+    return a
 
 
 # --------------------------------------------------------------------------- data
@@ -72,18 +91,49 @@ def place_data(tensors):
     return tensors, info
 
 
+XY_INPUT = False   # set in main(): with --xy-input, batches() appends the labels X, Y as 2 channels
+COLS = [0, 1, 2]   # set in main(): label columns of --targets (metrics, CSVs, plots)
+
+
 def batches(X, Y, idx, batch_size, shuffle=False):
-    """Batches of (x, y) on DEVICE; images go from float16 to float32 (B, 1, H, W) here."""
+    """Batches of (x, y) on DEVICE; images go from float16 to float32 (B, 1, H, W) here.
+    With XY_INPUT: x is (B, 3, H, W), channels 1 and 2 are constant = label X and Y (read by XYInput)."""
     if shuffle:
         idx = idx[torch.randperm(len(idx))]
     for i in range(0, len(idx), batch_size):
         j = idx[i:i + batch_size].to(X.device)
-        yield X[j].to(DEVICE).float().unsqueeze(1), Y[j].to(DEVICE)
+        x, y = X[j].to(DEVICE).float().unsqueeze(1), Y[j].to(DEVICE)
+        if XY_INPUT:
+            x = torch.cat([x, y[:, :2, None, None].expand(-1, -1, *x.shape[2:])], dim=1)
+        yield x, y
 
 
 def labels(Y, idx):
-    """Labels of the images idx as a numpy array."""
-    return Y[idx.to(Y.device)].cpu().numpy()
+    """Labels (--targets columns) of the images idx as a numpy array."""
+    return Y[idx.to(Y.device)].cpu().numpy()[:, COLS]
+
+
+class XYInput(nn.Module):
+    """Late fusion: base.features(image) + the 2 values X, Y (standardized) -> new head -> 3 outputs.
+    mode "true": the label X, Y from input channels 1-2; mode "zero": zeros instead (same network,
+    no information). The base model's own head is not used."""
+
+    def __init__(self, base, feat_dim, mean, std, mode, hidden=64):
+        super().__init__()
+        self.base, self.mode = base, mode
+        self.register_buffer("mean", mean[:2].clone())
+        self.register_buffer("std", std[:2].clone())
+        self.head = nn.Sequential(nn.Linear(feat_dim + 2, hidden), nn.ReLU(), nn.Linear(hidden, 3))
+
+    def features(self, x):
+        xy = (x[:, 1:3, 0, 0].float() - self.mean) / self.std
+        if self.mode == "zero":
+            xy = torch.zeros_like(xy)
+        f = self.base.features(x[:, :1])
+        return torch.cat([f, xy.to(f.dtype)], dim=1)
+
+    def forward(self, x):
+        return self.head(self.features(x))
 
 
 # --------------------------------------------------------------------------- training / evaluation
@@ -111,7 +161,7 @@ def predict(model, X, Y, idx, norm):
     for x, _ in batches(X, Y, idx, EVAL_BATCH_SIZE):
         with AUTOCAST():
             preds.append((model(x).float() * sd + mu).cpu())
-    return torch.cat(preds).numpy()
+    return torch.cat(preds).numpy()[:, COLS]
 
 
 @torch.no_grad()
@@ -134,8 +184,12 @@ def adabn(model, X, Y, idx):
 
 # --------------------------------------------------------------------------- main
 def main():
+    global XY_INPUT, COLS
     a = parse_args()
     torch.manual_seed(a.seed)
+    XY_INPUT = a.xy_input != "none"
+    COLS = [log.LABELS.index(c) for c in a.targets]
+    log.TARGETS = a.targets
 
     # ---- data
     t0 = time.time()
@@ -152,38 +206,59 @@ def main():
     # ---- model, optimiser, target standardization
     module = importlib.import_module(f"models.{a.model}")
     model = module.build().to(DEVICE)
-    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=WEIGHT_DECAY)
-    steps_per_epoch = (len(train) + BATCH_SIZE - 1) // BATCH_SIZE
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.epochs * steps_per_epoch)
-    loss_fn = nn.MSELoss()
     y_train = Ys[train.to(Ys.device)].to(DEVICE)
     norm = (y_train.mean(0), y_train.std(0))          # sim_train only
+    if XY_INPUT:   # wrap: features of the image + X, Y -> new head
+        feat_dim = adversarial.feature_dim(model, (1, *Xs.shape[1:]), DEVICE)
+        model = XYInput(model, feat_dim, norm[0], norm[1], a.xy_input).to(DEVICE)
+    dann = None
+    if a.dann:   # wrap: feature extractor = model.features, regressor = model.head, + discriminator
+        feat_dim = adversarial.feature_dim(model, (1, *Xs.shape[1:]), DEVICE)
+        model = adversarial.DANN(model, feat_dim).to(DEVICE)
+        dann = {"lambda_max": a.lambda_max, "feature_dim": feat_dim, "discriminator_hidden": adversarial.DISC_HIDDEN,
+                "discriminator_params": sum(p.numel() for p in model.discriminator.parameters()),
+                "discriminator": "LayerNorm -> Linear -> LeakyReLU(0.2) -> Linear",
+                "discriminator_optimizer": f"Adam, constant lr {adversarial.DISC_LR}, no weight decay",
+                "clip_norm": adversarial.CLIP_NORM}
+    # base model: AdamW + OneCycle (as without DANN); the discriminator gets its own optimizer below
+    opt = torch.optim.AdamW((model.base if a.dann else model).parameters(), lr=a.lr, weight_decay=WEIGHT_DECAY)
+    steps_per_epoch = (len(train) + BATCH_SIZE - 1) // BATCH_SIZE
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.epochs * steps_per_epoch)
+    mse = nn.MSELoss()
+
+    def loss_fn(pred, target):   # only the --targets columns (all three by default)
+        return mse(pred[:, COLS], target[:, COLS])
     n_params = sum(p.numel() for p in model.parameters())
 
-    is_adversarial = hasattr(model, "domain_classifier")
-    if is_adversarial:
+    if a.dann:
         epoch_fn = partial(
             adversarial.train_epoch,
+            opt_d=torch.optim.Adam(model.discriminator.parameters(), lr=adversarial.DISC_LR),
             batches=batches, batch_size=BATCH_SIZE, autocast=AUTOCAST, lambda_max=a.lambda_max,
             exp_batches=lambda: batches(Xe, Ye, adapt, BATCH_SIZE, shuffle=True),
         )
     else:
         epoch_fn = train_epoch
 
-    run = log.new_run(RUNS_DIR, a.model, a.name)
+    run_name = (a.model + ("_dann" if a.dann else "") + (f"_xy{a.xy_input}" if XY_INPUT else "")
+                + (f"_{a.targets}" if a.targets != log.LABELS else ""))
+    run = log.new_run(RUNS_DIR, run_name, a.name)
     log.write_config(run, {
         "args": vars(a), "batch_size": BATCH_SIZE, "weight_decay": WEIGHT_DECAY,
-        "optimizer": "AdamW + OneCycleLR", "loss": "MSE", "device": str(DEVICE),
+        "optimizer": "AdamW + OneCycleLR", "loss": f"MSE on {a.targets}", "device": str(DEVICE),
         "bf16": AUTOCAST is not contextlib.nullcontext,
         "params": n_params,
         "target_norm": {"mean": norm[0].tolist(), "std": norm[1].tolist(), "labels": log.LABELS},
         "data_placement": placement,
+        "dann": dann,                                    # None without --dann
         "model_config": getattr(module, "CONFIG", {}),   # sizes from the model file, {} if it has none
         "split": split_info(),
         "split_sizes": {"sim_train": len(train), "sim_val": len(val),
                         "exp_adapt": len(adapt), "exp_test": len(s["exp_test"])},
     }, model)
-    print(f"model {a.model}: {n_params / 1e6:.2f}M params on {DEVICE} -> {run}")
+    print(f"model {a.model}{' + DANN (lambda_max ' + str(a.lambda_max) + ')' if a.dann else ''}"
+          f"{' + XY input (' + a.xy_input + ')' if XY_INPUT else ''}, targets {a.targets}: "
+          f"{n_params / 1e6:.2f}M params on {DEVICE} -> {run}")
 
     # ---- training: best checkpoint on sim_val
     train_eval = train[torch.randperm(len(train), generator=torch.Generator().manual_seed(0))[:TRAIN_EVAL_SIZE]]
@@ -191,7 +266,9 @@ def main():
     best, best_ep, rows = float("inf"), 0, []
     for ep in range(1, a.epochs + 1):
         t0 = time.time()
-        train_loss = epoch_fn(model, opt, sched, loss_fn, Xs, Ys, train, norm)
+        out = epoch_fn(model, opt, sched, loss_fn, Xs, Ys, train, norm)
+        extra = out if isinstance(out, dict) else {"train_loss_std": out}   # DANN: + domain_loss, disc_acc, lambda
+        train_loss = extra.pop("train_loss_std")
         mt = log.metrics(predict(model, Xs, Ys, train_eval, norm), y_train_eval)
         mv = log.metrics(predict(model, Xs, Ys, val, norm), y_val)
         me = log.metrics(predict(model, Xe, Ye, adapt, norm), y_adapt)
@@ -200,7 +277,7 @@ def main():
         if is_best:
             best, best_ep = mv["MSE"], ep
             torch.save(model.state_dict(), run / "best.pt")
-        rows.append(log.epoch_row(ep, train_loss, mt, mv, me, sched.get_last_lr()[0], time.time() - t0))
+        rows.append(log.epoch_row(ep, train_loss, mt, mv, me, sched.get_last_lr()[0], time.time() - t0, extra))
         log.log_epoch(run, rows, best_ep, is_best)
 
     # ---- final evaluation with the best checkpoint
@@ -211,7 +288,7 @@ def main():
     if ada is not None:
         evals += [(f"{k}_adabn", ada, Xe, Ye, s[k]) for k in exp_splits]
 
-    y_mean = norm[0].cpu().numpy()   # baseline: always predict the training mean
+    y_mean = norm[0].cpu().numpy()[COLS]   # baseline: always predict the training mean
     results = {"best_epoch": best_ep, "last_epoch": a.epochs, "splits": {}}
     for name, m, X, Y, idx in evals:
         pred, true = predict(m, X, Y, idx, norm), labels(Y, idx)

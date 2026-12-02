@@ -63,6 +63,9 @@ def _(LABELS, Path, csv, json, reload, runs_dir):
         out = {
             "run": name,
             "model": a["model"],
+            "dann": a.get("lambda_max", "") if a.get("dann") else "",
+            "targets": a.get("targets", "XYZ"),
+            "xy_input": a.get("xy_input", "none"),
             "name": a.get("name", ""),
             "data": data_name(a["cache"]),
             "epochs": a["epochs"],
@@ -83,7 +86,7 @@ def _(LABELS, Path, csv, json, reload, runs_dir):
             s = (m or {}).get("splits", {}).get(split)
             out[f"{short}_MSE"] = round(s["MSE"], 5) if s else ""
             for c_ in LABELS:
-                out[f"{short}_R2_{c_}"] = round(s[f"R2_{c_}"], 3) if s else ""
+                out[f"{short}_R2_{c_}"] = round(s[f"R2_{c_}"], 3) if s and f"R2_{c_}" in s else ""
         return out
 
     rows = [row(n, r) for n, r in runs.items()]
@@ -169,7 +172,7 @@ def _(LABELS, colors, mo, plt, runs, selected):
     for _j, _key in enumerate(["MSE"] + [f"R2_{c}" for c in LABELS]):
         for _i, _n in enumerate(_done):
             _sp = runs[_n]["metrics"]["splits"]
-            _vals = [_sp[s][_key] if s in _sp else float("nan") for s in _present]
+            _vals = [_sp[s].get(_key, float("nan")) if s in _sp else float("nan") for s in _present]
             _ax[_j].bar([k + _i * _w for k in range(len(_present))], _vals, _w, label=_n, color=colors[_n])
         if _key == "MSE":   # baseline: always predicting the sim_train mean
             _b = runs[_done[0]]["metrics"]["splits"]
@@ -198,6 +201,16 @@ def _(mo, runs, selected):
 
     mo.vstack([mo.md("## Plots per run"),
                mo.accordion({n: _tabs(runs[n]["dir"]) for n in selected}, multiple=True)])
+    return
+
+
+@app.cell
+def _():
+    return
+
+
+@app.cell
+def _():
     return
 
 

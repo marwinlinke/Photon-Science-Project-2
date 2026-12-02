@@ -74,6 +74,23 @@ python src/train.py --cache data/cache/<settings> --final                  # + e
   | `fc` | all pixels, fully connected 2048-1024-256 (best model of Project 1) | 36M |
   | `fc_profiles` | mean per row and per column (H + W values), same fully connected layers | 2.9M |
   | `cnn_coord` | image + x/y coordinate maps (CoordConv), 4 conv blocks, flattened 8×8 grid + MLP; keeps position information | 1.1M |
+  | `cnn_groupnorm` | small CNN with GroupNorm, pooled to 2×2 + MLP (the former DANN network) | 0.2M |
+
+- `--dann [--lambda-max 0.3]` (Task 4): domain-adversarial training around any of these models
+  (`src/adversarial.py`): feature extractor = `features()`, regressor = `head`, plus a domain
+  discriminator behind a gradient reversal layer, trained on `exp_adapt` images (labels unused).
+  Runs are named `<model>_dann`; `log.csv` gets `domain_loss`, `disc_acc` and `lambda` per epoch
+  (domain_loss ≈ 0.69 / disc_acc ≈ 0.5 = domains not separable). `--lambda-max 0` = control run.
+  The discriminator (LayerNorm → Linear → LeakyReLU → Linear) has its own Adam optimizer with a
+  constant learning rate; gradients are clipped. `disc_acc` should stay clearly above 0.5 while
+  lambda is small and only drop slowly as lambda rises; a sudden drop to 0.5 means it collapsed.
+- `--targets Z` (or `XY`, ...): loss and all metrics only on these labels (the model keeps 3 outputs,
+  the others get no gradient and are not reported). Run name gets `_Z`. The `MSE` of such a run is
+  the mean over its targets only, so compare runs by `R2_Z` / `MSE_Z`.
+- `--xy-input true|zero` (late fusion): the labels X, Y (standardized) are appended to `features()`,
+  followed by a new head (Linear 64 → ReLU → Linear). `true` = oracle (true X, Y also at evaluation),
+  `zero` = zeros instead (control with the same network). Run name gets `_xytrue` / `_xyzero`.
+  Not combinable with `--dann`. `temp/train_z.sh` runs both for Z on flip.
 - Loss: MSE on standardized targets (sim_train mean/std); all metrics are in label units.
 - The best checkpoint is chosen on `sim_val` only. The experiment is evaluated after every epoch
   (`exp_adapt`) for monitoring, and once more with AdaBN (BatchNorm statistics re-estimated on
