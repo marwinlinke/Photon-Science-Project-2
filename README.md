@@ -84,6 +84,13 @@ python src/train.py --cache data/cache/<settings> --final                  # + e
   The discriminator (LayerNorm → Linear → LeakyReLU → Linear) has its own Adam optimizer with a
   constant learning rate; gradients are clipped. `disc_acc` should stay clearly above 0.5 while
   lambda is small and only drop slowly as lambda rises; a sudden drop to 0.5 means it collapsed.
+- `--targets Z` (or `XY`, ...): loss and all metrics only on these labels (the model keeps 3 outputs,
+  the others get no gradient and are not reported). Run name gets `_Z`. The `MSE` of such a run is
+  the mean over its targets only, so compare runs by `R2_Z` / `MSE_Z`.
+- `--xy-input true|zero` (late fusion): the labels X, Y (standardized) are appended to `features()`,
+  followed by a new head (Linear 64 → ReLU → Linear). `true` = oracle (true X, Y also at evaluation),
+  `zero` = zeros instead (control with the same network). Run name gets `_xytrue` / `_xyzero`.
+  Not combinable with `--dann`. `temp/train_z.sh` runs both for Z on flip.
 - Loss: MSE on standardized targets (sim_train mean/std); all metrics are in label units.
 - The best checkpoint is chosen on `sim_val` only. The experiment is evaluated after every epoch
   (`exp_adapt`) for monitoring, and once more with AdaBN (BatchNorm statistics re-estimated on

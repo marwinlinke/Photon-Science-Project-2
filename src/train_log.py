@@ -6,11 +6,11 @@ Run folder runs/<date-time>_<model>[_<name>]/:
     log.csv       one row per epoch: train_loss_std (running, standardized units), train_* (fixed
                   sample of sim_train, evaluated like sim_val -> directly comparable), val_*, exp_*,
                   with --dann also domain_loss, disc_acc (balanced) and lambda, then lr, seconds
-    loss.png      MSE over epochs (mean, X, Y, Z) for train / sim_val / exp_adapt, updated every epoch
+    loss.png      MSE over epochs (mean, X, Y, Z; with --targets only those) for train / sim_val / exp_adapt, updated every epoch
     best.pt       best checkpoint (lowest sim_val MSE), saved by train.py
     metrics.json  best/last epoch; final R² / MAE / MSE per split incl. AdaBN, each with a
                   baseline (always predicting the sim_train mean)
-    predictions_<split>.csv   true and predicted X/Y/Z per image of the best checkpoint
+    predictions_<split>.csv   true and predicted X/Y/Z (--targets only) per image of the best checkpoint
     pred_<split>.png          predicted vs. true X/Y/Z
 """
 import csv
@@ -21,13 +21,15 @@ from pathlib import Path
 import numpy as np
 
 LABELS = "XYZ"
+TARGETS = "XYZ"   # set by train.py (--targets): the labels in pred/true arrays, metrics, CSVs and plots
 
 
 # --------------------------------------------------------------------------- metrics
 def metrics(pred, true):
-    """R², MAE and MSE per label + overall MSE. pred, true: (N, 3) arrays in label units."""
+    """R², MAE and MSE per label + overall MSE (mean over TARGETS).
+    pred, true: (N, len(TARGETS)) arrays in label units."""
     out = {}
-    for j, c in enumerate(LABELS):
+    for j, c in enumerate(TARGETS):
         err = pred[:, j] - true[:, j]
         out[f"R2_{c}"] = float(1 - (err ** 2).sum() / ((true[:, j] - true[:, j].mean()) ** 2).sum())
         out[f"MAE_{c}"] = float(np.abs(err).mean())
@@ -72,9 +74,9 @@ def log_epoch(run, rows, best_ep, is_best):
         w.writeheader(); w.writerows(rows)
     plot_losses(rows, best_ep, run / "loss.png")
     r = rows[-1]
+    r2 = lambda split: "/".join(f"{r[f'{split}_R2_{c}']:.3f}" for c in TARGETS)
     print(f"ep {r['epoch']:3d} | train MSE {r['train_MSE']:.5f} | val MSE {r['val_MSE']:.5f} "
-          f"R² {r['val_R2_X']:.3f}/{r['val_R2_Y']:.3f}/{r['val_R2_Z']:.3f} | "
-          f"exp R² {r['exp_R2_X']:.3f}/{r['exp_R2_Y']:.3f}/{r['exp_R2_Z']:.3f} | "
+          f"R² {TARGETS} {r2('val')} | exp R² {r2('exp')} | "
           + (f"dom {r['domain_loss']:.3f} acc {r['disc_acc']:.2f} λ {r['lambda']:.2f} | " if "domain_loss" in r else "")
           + f"{r['seconds']:.0f}s{' *' if is_best else ''}")
 
@@ -82,9 +84,9 @@ def log_epoch(run, rows, best_ep, is_best):
 def save_split(run, name, idx, true, pred):
     """predictions_<name>.csv + pred_<name>.png for one evaluated split."""
     scatter(pred, true, name, run / f"pred_{name}.png")
+    header = ",".join(["index"] + [f"true_{c}" for c in TARGETS] + [f"pred_{c}" for c in TARGETS])
     np.savetxt(run / f"predictions_{name}.csv", np.c_[idx, true, pred], delimiter=",",
-               header="index,true_X,true_Y,true_Z,pred_X,pred_Y,pred_Z", comments="",
-               fmt=["%d"] + ["%.6f"] * 6)
+               header=header, comments="", fmt=["%d"] + ["%.6f"] * (2 * len(TARGETS)))
 
 
 def write_results(run, results):
@@ -92,10 +94,10 @@ def write_results(run, results):
     (run / "metrics.json").write_text(json.dumps(results, indent=2))
     print(f"\nbest checkpoint: epoch {results['best_epoch']} of {results['last_epoch']}")
     for name, r in results["splits"].items():
-        b = r["baseline"]
-        print(f"  {name:16s} R² X/Y/Z {r['R2_X']:7.3f} {r['R2_Y']:7.3f} {r['R2_Z']:7.3f} | "
-              f"MAE X/Y/Z {r['MAE_X']:.4f} {r['MAE_Y']:.4f} {r['MAE_Z']:.4f} "
-              f"(baseline {b['MAE_X']:.4f} {b['MAE_Y']:.4f} {b['MAE_Z']:.4f})")
+        b, t = r["baseline"], "/".join(TARGETS)
+        print(f"  {name:16s} R² {t} " + " ".join(f"{r[f'R2_{c}']:7.3f}" for c in TARGETS)
+              + f" | MAE {t} " + " ".join(f"{r[f'MAE_{c}']:.4f}" for c in TARGETS)
+              + " (baseline " + " ".join(f"{b[f'MAE_{c}']:.4f}" for c in TARGETS) + ")")
 
 
 # --------------------------------------------------------------------------- plots
@@ -109,21 +111,25 @@ def _plt():
 def scatter(pred, true, title, path):
     """Predicted vs. true, one panel per label."""
     _, plt = _plt()
-    fig, ax = plt.subplots(1, 3, figsize=(13, 4))
-    for j, a in enumerate(ax):
+    fig, ax = plt.subplots(1, len(TARGETS), figsize=(4.4 * len(TARGETS), 4), squeeze=False)
+    for j, a in enumerate(ax[0]):
         a.scatter(true[:, j], pred[:, j], s=3, alpha=.4)
         lo, hi = true[:, j].min(), true[:, j].max()
         a.plot([lo, hi], [lo, hi], "k--", lw=1)
-        a.set_xlabel("true"); a.set_ylabel("predicted"); a.set_title(f"{title}: {LABELS[j]}")
+        a.set_xlabel("true"); a.set_ylabel("predicted"); a.set_title(f"{title}: {TARGETS[j]}")
     fig.tight_layout(); fig.savefig(path, dpi=110); plt.close(fig)
 
 
 def plot_losses(rows, best_ep, path):
-    """1 x 4: MSE over epochs (mean, X, Y, Z) for train / sim_val / exp_adapt; dotted line = best epoch."""
+    """1 x 4: MSE over epochs (mean, X, Y, Z) for train / sim_val / exp_adapt; dotted line = best epoch.
+    With fewer TARGETS only those (+ mean if more than one)."""
     matplotlib, plt = _plt()
     ep = [r["epoch"] for r in rows]
-    fig, ax = plt.subplots(1, 4, figsize=(18, 3.8))
-    for a, key, title in zip(ax, ["MSE", "MSE_X", "MSE_Y", "MSE_Z"], ["mean", "X", "Y", "Z"]):
+    keys = (["MSE"] if len(TARGETS) > 1 else []) + [f"MSE_{c}" for c in TARGETS]
+    titles = (["mean"] if len(TARGETS) > 1 else []) + list(TARGETS)
+    fig, ax = plt.subplots(1, len(keys), figsize=(4.5 * len(keys), 3.8), squeeze=False)
+    ax = ax[0]
+    for a, key, title in zip(ax, keys, titles):
         for split, label in (("train", "train"), ("val", "sim_val"), ("exp", "exp_adapt")):
             a.plot(ep, [r[f"{split}_{key}"] for r in rows], marker=".", label=label)
         if best_ep:
