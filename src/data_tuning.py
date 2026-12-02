@@ -3,6 +3,7 @@
 #     marimo edit src/data_tuning.py     # editable notebook in the browser
 #     marimo run src/data_tuning.py      # app view only
 # Needs: pip install -r requirements-local.txt (local only; the server does not need marimo)
+
 import marimo
 
 __generated_with = "0.25.1"
@@ -84,6 +85,7 @@ def _(mo):
     Short version of the exploration notebook, on the loaded subset. Key findings so far:
     sim = sparse ray hits (9 discrete levels, ~70% zeros); exp = smooth, with a strong background
     gradient and no zeros; exp labels lie inside the sim range; X/Y are a scan grid, Z has 3 main levels.
+    Z changes mainly contrast, fine structure and sharpness, hardly the position (comparison below).
     The image comparison (mean images, profiles, total intensity, PCA) is further down, original vs. preprocessed.
     """)
     return
@@ -123,6 +125,106 @@ def _(Ye, Ys, np, plt):
     _ax[4].set_xlabel("X"); _ax[4].set_ylabel("Z"); _ax[4].set_title("X–Z: exp has ~3 Z levels"); _ax[4].legend(fontsize=7)
     _fig.tight_layout()
     _fig
+    return
+
+
+@app.cell
+def _(Ye, np):
+    # --- what does Z change? The experiment measured the same X-Y positions at all three Z levels,
+    # so images at identical position that differ only in Z can be compared directly (exp only:
+    # the simulation has no exact repeats of a position at other Z values).
+    from collections import defaultdict as _dd
+    from scipy.ndimage import gaussian_filter as _gauss
+
+    Z_LEVELS = (0.44, 0.70, 0.96)
+
+    def _find_triplets(Y, grid=0.005, tol=0.03):
+        groups = _dd(dict)
+        for i, (x, y, z) in enumerate(Y):
+            groups[(int(round(x / grid)), int(round(y / grid)))][round(float(z), 2)] = i
+        rows = []
+        for g in groups.values():
+            row = []
+            for t in Z_LEVELS:
+                z = min(g, key=lambda z: abs(z - t))
+                row.append(g[z] if abs(z - t) < tol else -1)
+            if min(row) >= 0:
+                rows.append(row)
+        return np.array(rows, dtype=int)
+
+    z_trip = _find_triplets(Ye)   # (positions, 3): exp indices at Z 0.44 / 0.70 / 0.96
+
+    def z_features(im):
+        """Image properties that could carry Z: intensity, contrast, fine structure, sharpness, position."""
+        bg = np.percentile(im, 10)
+        sig = np.clip(im - bg, 0, None)
+        gy, gx = np.gradient(_gauss(im, 1))
+        tot = sig.sum() + 1e-9
+        rr, cc = np.mgrid[:im.shape[0], :im.shape[1]]
+        cr, cc_ = (sig * rr).sum() / tot, (sig * cc).sum() / tot
+        return {"signal (mean above bg)": sig.mean(),
+                "contrast (p99 - p10)": np.percentile(im, 99) - bg,
+                "fine structure (std high-pass)": (im - _gauss(im, 2)).std(),
+                "edge sharpness (mean gradient)": np.hypot(gx, gy).mean(),
+                "position: centroid row": cr, "position: centroid col": cc_,
+                "extent: spread row": np.sqrt((sig * (rr - cr) ** 2).sum() / tot),
+                "extent: spread col": np.sqrt((sig * (cc - cc_) ** 2).sum() / tot)}
+
+    def z_share(X3):
+        """X3: (positions, 3, H, W). Per feature: share of its variation that comes from Z at fixed
+        position (vs. from the position itself) and the median change from Z 0.44 to Z 0.96."""
+        F = [[z_features(im) for im in trip] for trip in X3]
+        out = {}
+        for name in F[0][0]:
+            v = np.array([[f[name] for f in trip] for trip in F])          # (positions, 3)
+            within, between = v.var(1).mean(), v.mean(1).var()
+            out[name] = {"Z share": within / (within + between + 1e-12),
+                         "change Z .44->.96": np.median((v[:, 2] - v[:, 0]) / (np.abs(v[:, 0]) + 1e-9))}
+        return out
+
+    return Z_LEVELS, z_share, z_trip
+
+
+@app.cell
+def _(mo, z_trip):
+    z_pos = mo.ui.slider(0, len(z_trip) - 1, value=0, show_value=True, debounce=True,
+                         label="exp position (measured at all 3 Z levels)")
+    return (z_pos,)
+
+
+@app.cell
+def _(Xe_raw, mo, z_share, z_trip):
+    # computed once (raw data); the position slider below only redraws the images
+    with mo.status.spinner("Z comparison (raw) ..."):
+        z_raw = z_share(Xe_raw[z_trip])
+    return (z_raw,)
+
+
+@app.cell
+def _(Xe_raw, Ye, Z_LEVELS, mo, np, plt, z_pos, z_raw, z_trip):
+    _t = z_trip[z_pos.value]
+    _ims = [Xe_raw[i] for i in _t]
+    _fig, _ax = plt.subplots(1, 4, figsize=(16, 4))
+    _lo, _hi = min(i.min() for i in _ims), max(i.max() for i in _ims)
+    for _a, _im, _i in zip(_ax, _ims, _t):
+        _a.imshow(_im, cmap="inferno", vmin=_lo, vmax=_hi); _a.axis("off")
+        _a.set_title(f"X {Ye[_i, 0]:.3f}  Y {Ye[_i, 1]:.3f}  Z {Ye[_i, 2]:.2f}", fontsize=9)
+    _d = _ims[2] - _ims[0]; _m = np.abs(_d).max()
+    _ax[3].imshow(_d, cmap="RdBu_r", vmin=-_m, vmax=_m); _ax[3].axis("off")
+    _ax[3].set_title(f"Z {Z_LEVELS[2]} minus Z {Z_LEVELS[0]}", fontsize=9)
+    _fig.tight_layout()
+    mo.vstack([
+        mo.md(f"### What does Z change? (raw experiment)\n"
+              f"{len(z_trip)} X-Y positions were measured at all three Z levels, so images at the **same position** "
+              "can be compared. *Z share* = part of a property's variation that comes from Z rather than from the "
+              "position (0 = only position matters, 1 = only Z). On the raw data, Z mainly changes contrast, fine "
+              "structure and sharpness; position and extent are set almost entirely by X and Y. "
+              "The same comparison after preprocessing is further down."),
+        z_pos, _fig,
+        mo.ui.table([{"property": k, "Z share": round(float(v["Z share"]), 2),
+                      "change Z .44 -> .96": f"{v['change Z .44->.96']:+.0%}"} for k, v in z_raw.items()],
+                    selection=None),
+    ])
     return
 
 
@@ -273,8 +375,8 @@ def _(Xe_live_raw, Xs_live_raw, bg, mo, np, p, preprocess):
 
 @app.cell
 def _(mo):
-    seed = mo.ui.number(0, 9999, value=0, label="example seed")
-    n_ex = mo.ui.slider(2, 6, value=4, label="examples", show_value=True)
+    seed = mo.ui.number(0, 9999, value=0, label="example seed", debounce=True)
+    n_ex = mo.ui.slider(2, 6, value=4, label="examples", show_value=True, debounce=True)
     mo.hstack([seed, n_ex], justify="start")
     return n_ex, seed
 
@@ -328,6 +430,51 @@ def _(bg, plt):
 
 
 @app.cell
+def _(Xe_raw, bg, mo, p, preprocess, z_share, z_trip):
+    # depends on the settings only; the position slider only redraws the images below
+    with mo.status.spinner("Z comparison (preprocessed) ..."):
+        _flat = preprocess(Xe_raw[z_trip.ravel()], p, bg)
+        z_Xp = _flat.reshape(len(z_trip), 3, *_flat.shape[1:])
+        z_pp = z_share(z_Xp)
+    return z_Xp, z_pp
+
+
+@app.cell
+def _(Xe_raw, Ye, Z_LEVELS, mo, np, plt, z_Xp, z_pos, z_pp, z_raw, z_trip):
+    _zp = z_pp
+    _Xp = z_Xp
+    _t = z_trip[z_pos.value]
+    _fig, _ax = plt.subplots(2, 4, figsize=(16, 8))
+    for _r, (_imgs, _lab) in enumerate([([Xe_raw[i] for i in _t], "raw"), (list(_Xp[z_pos.value]), "preprocessed")]):
+        _lo, _hi = min(i.min() for i in _imgs), max(i.max() for i in _imgs)
+        for _c, (_im, _i) in enumerate(zip(_imgs, _t)):
+            _ax[_r, _c].imshow(_im, cmap="inferno", vmin=_lo, vmax=_hi); _ax[_r, _c].axis("off")
+            _ax[_r, _c].set_title(f"{_lab}: Z {Ye[_i, 2]:.2f}", fontsize=9)
+        _d = _imgs[2] - _imgs[0]; _m = np.abs(_d).max() + 1e-9
+        _ax[_r, 3].imshow(_d, cmap="RdBu_r", vmin=-_m, vmax=_m); _ax[_r, 3].axis("off")
+        _ax[_r, 3].set_title(f"{_lab}: Z {Z_LEVELS[2]} minus Z {Z_LEVELS[0]}", fontsize=9)
+    _fig.tight_layout()
+    _key = ["contrast (p99 - p10)", "fine structure (std high-pass)", "edge sharpness (mean gradient)"]
+    _before = np.mean([z_raw[k]["Z share"] for k in _key])
+    _after = np.mean([_zp[k]["Z share"] for k in _key])
+    mo.vstack([
+        mo.md(f"### How much Z information survives the preprocessing? (experiment)\n"
+              f"Same position as above (slider in *Data overview*), raw vs. current settings. "
+              f"Mean Z share of contrast, fine structure and sharpness: **{_before:.2f} raw -> {_after:.2f} preprocessed**. "
+              "Counterpart to the domain gap check: that one shows how similar sim and exp become, this one what "
+              "the preprocessing removes from the property that carries Z. Settings that smooth fine structure "
+              "(sim blur, blur, dark cut, downsampling) tend to lower it."),
+        _fig,
+        mo.ui.table([{"property": k, "Z share raw": round(float(z_raw[k]["Z share"]), 2),
+                      "Z share preprocessed": round(float(_zp[k]["Z share"]), 2),
+                      "change Z .44 -> .96 raw": f"{z_raw[k]['change Z .44->.96']:+.0%}",
+                      "change Z .44 -> .96 preprocessed": f"{_zp[k]['change Z .44->.96']:+.0%}"} for k in z_raw],
+                    selection=None),
+    ])
+    return
+
+
+@app.cell
 def _(mo):
     mo.md("""
     ## Metrics
@@ -343,7 +490,7 @@ def _(mo):
 def _(mo):
     feat_kind = mo.ui.dropdown(["profiles + PCA20", "profiles", "PCA50"], value="profiles + PCA20",
                                label="regression features")
-    repeats = mo.ui.slider(1, 5, value=3, label="repeats", show_value=True)
+    repeats = mo.ui.slider(1, 5, value=3, label="repeats", show_value=True, debounce=True)
     run = mo.ui.run_button(label="Compute metrics")
     get_log, set_log = mo.state([])
     mo.hstack([feat_kind, repeats, run], justify="start", gap=2)

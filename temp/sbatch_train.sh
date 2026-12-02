@@ -1,74 +1,66 @@
 #!/bin/bash
-# Train all base models one after another WITH DANN (domain-adversarial training, Task 4) on one
-# prepared dataset (training only: the data must already exist, see below).
+# The next five tests in ONE job, one training after another:
+#   1-3  DANN lambda sweep on flip (lambda 0 and 0.1 exist already): lambda 0.3, 0.5, 1.0
+#        for cnn_groupnorm (no BatchNorm -> shows the pure adversarial effect) and cnn_coord (best model)
+#   4-5  seed repeats of the best run so far (cnn_coord on preprocessed1, no DANN, seed 0 exists): seeds 1, 2
 #
-#   cd Photon-Science-Project-2                                       # repo root, with .venv (see README)
-#   sbatch temp/sbatch_train.sh                                       # all five models on DATA=flip
-#   sbatch temp/sbatch_train.sh preprocessed1                         # other data (first argument)
-#   sbatch temp/sbatch_train.sh flip cnn_coord cnn_groupnorm          # data, then only these models
-#   sbatch --export=ALL,LAMBDA_MAX=0.3 temp/sbatch_train.sh flip      # other peak lambda (0 = control run)
-#   squeue -u $USER;  tail -f slurm-sbatch_train-<jobid>.out
+#   cd Photon-Science-Project-2          # repo root, with .venv (see README)
+#   sbatch temp/sbatch_train_all.sh
+#   squeue -u $USER;  tail -f slurm-sbatch_train_all-<jobid>.out
 #
-# Arguments: [DATA [MODEL ...]]   DATA = flip (default), preprocessed1 or original
+# Run folders (lambda / seed in the name, so the runs can be told apart):
+#   runs/<date-time>_cnn_groupnorm_dann_flip_l0.3/, ..._cnn_coord_dann_flip_l1/, ...
+#   runs/<date-time>_cnn_coord_preprocessed1_seed1/, ..._seed2/
+# Both caches must already exist (build commands in the header of temp/sbatch_train.sh).
 #
-# DATA (each run writes runs/<date-time>_<model>_dann_<DATA>/; same images, labels and splits in all):
-#   flip           (default) original data, simulation mirrored left-right, nothing else. Build once with
-#                    python src/preprocess.py --sim /vol/tmp/feueforp/project2_simulation_103k_norm16bin.h5
-#                      --exp /vol/tmp/feueforp/project2_experiment_norm16bin.h5 --bg-quantile -1 --offset-pct -1
-#                      --sim-blur 0 --blur 0 --downsample 1 --scale -1 --dark-cut -1 --flip-x sim
-#   preprocessed1  full preprocessing + flip (best results so far). Build once with
-#                    python src/preprocess.py --sim /vol/tmp/feueforp/project2_simulation_103k_norm16bin.h5
-#                      --exp /vol/tmp/feueforp/project2_experiment_norm16bin.h5 --bg-quantile 1 --offset-pct 3
-#                      --sim-blur 0.75 --blur 0 --downsample 1 --scale 98.5 --min-range 0.05 --dark-cut 0.3 --flip-x sim
-#   original       the raw files. Set up once with
-#                    mkdir -p data/original
-#                    ln -s /vol/tmp/feueforp/project2_simulation_103k_norm16bin.h5 data/original/sim.h5
-#                    ln -s /vol/tmp/feueforp/project2_experiment_norm16bin.h5 data/original/exp.h5
-#
-# DANN processes a sim and an exp batch per step, so each epoch takes about twice as long as without.
-# Expected runtime on an A100 (100 epochs): conv_mixer ~100 min, cnn_coord ~60 min, cnn_groupnorm,
-# fc and fc_profiles a few minutes to ~30 min each, plus ~3 min data loading per model -> about 4 h.
-# The job name is shared with the training jobs without DANN: with --dependency=singleton at most one
-# of these jobs of yours runs at a time.
+# Expected runtime on an A100 (100 epochs, measured): cnn_coord + DANN ~52 min, cnn_groupnorm + DANN ~16 min,
+# cnn_coord without DANN ~28 min, plus ~3 min data loading per training -> about 4 h 50 min.
+# Same job name as the other training jobs: with --dependency=singleton only one of them runs at a time.
 #SBATCH --job-name=train_all
 #SBATCH --partition=gpu
 #SBATCH --gres=gpu:a10080gb:1
 #SBATCH --cpus-per-task=2
 #SBATCH --mem=16G
-#SBATCH --time=06:00:00
+#SBATCH --time=07:00:00
 #SBATCH --dependency=singleton
-#SBATCH --output=slurm-sbatch_train-%j.out
+#SBATCH --output=slurm-sbatch_train_all-%j.out
 
 EPOCHS=100
-DATA="${1:-flip}"                                                   # first argument, default flip
-shift $(( $# > 0 ? 1 : 0 ))
-MODELS="${*:-conv_mixer fc fc_profiles cnn_coord cnn_groupnorm}"   # further arguments, default all five
-LAMBDA_MAX="${LAMBDA_MAX:-0.1}"                                     # peak GRL coefficient (train.py default)
-
-case "$DATA" in
-    original)      CACHE=data/original ;;
-    flip)          CACHE=data/cache/bg-off_crop-off_off-off_sqrt0_sb0_blur0_ds1_sc-off_mr0.001_dc-off_fxsim ;;
-    preprocessed1) CACHE=data/cache/bg1_crop-off_off3_sqrt0_sb0.75_blur0_ds1_sc98.5_mr0.05_dc0.3_fxsim ;;
-    *)             echo "unknown DATA=$DATA (original, flip, preprocessed1)"; exit 1 ;;
-esac
+FLIP=data/cache/bg-off_crop-off_off-off_sqrt0_sb0_blur0_ds1_sc-off_mr0.001_dc-off_fxsim
+PRE1=data/cache/bg1_crop-off_off3_sqrt0_sb0.75_blur0_ds1_sc98.5_mr0.05_dc0.3_fxsim
+LAMBDAS="0.3 0.5 1"
+SWEEP_MODELS="cnn_groupnorm cnn_coord"
+SEEDS="1 2"
 
 cd "$SLURM_SUBMIT_DIR"
 source .venv/bin/activate
 export PYTHONUNBUFFERED=1   # print each line immediately (otherwise the .out log fills only in chunks)
 
-echo "job $SLURM_JOB_ID on $(hostname), $(date) | DANN lambda_max=$LAMBDA_MAX | DATA=$DATA | models: $MODELS"
+echo "job $SLURM_JOB_ID on $(hostname), $(date)"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 python -c "import torch; print('torch', torch.__version__, '| cuda', torch.cuda.is_available())"
 
-[ -r "$CACHE/sim.h5" ] && [ -r "$CACHE/exp.h5" ] || {
-    echo "no data in $CACHE: build it first (command in the header of this script)"; exit 1; }
+for c in "$FLIP" "$PRE1"; do
+    [ -r "$c/sim.h5" ] && [ -r "$c/exp.h5" ] || {
+        echo "no data in $c: build it first (commands in the header of temp/sbatch_train.sh)"; exit 1; }
+done
 
-# ---- training with DANN; a failed model does not stop the others
 failed=""
-for m in $MODELS; do
-    echo; echo "===== $m + DANN (lambda_max $LAMBDA_MAX, $EPOCHS epochs, DATA=$DATA), $(date)"
-    python src/train.py --cache "$CACHE" --model "$m" --epochs "$EPOCHS" --dann --lambda-max "$LAMBDA_MAX" \
-        --name "$DATA" || failed="$failed $m"
+
+# ---- tests 1-3: DANN lambda sweep on flip
+for l in $LAMBDAS; do
+    for m in $SWEEP_MODELS; do
+        echo; echo "===== $m + DANN lambda_max $l on flip ($EPOCHS epochs), $(date)"
+        python src/train.py --cache "$FLIP" --model "$m" --epochs "$EPOCHS" --dann --lambda-max "$l" \
+            --name "flip_l$l" || failed="$failed ${m}_l$l"
+    done
+done
+
+# ---- tests 4-5: seed repeats of cnn_coord on preprocessed1 (no DANN)
+for s in $SEEDS; do
+    echo; echo "===== cnn_coord on preprocessed1, seed $s ($EPOCHS epochs), $(date)"
+    python src/train.py --cache "$PRE1" --model cnn_coord --epochs "$EPOCHS" --seed "$s" \
+        --name "preprocessed1_seed$s" || failed="$failed cnn_coord_seed$s"
 done
 
 echo; echo "done $(date)"
