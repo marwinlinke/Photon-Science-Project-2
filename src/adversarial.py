@@ -2,6 +2,7 @@
 
     python src/train.py --cache data/cache/<settings> --model cnn_coord --dann --lambda-max 0.3
     python src/train.py --cache data/cache/<settings> --model cnn_coord --dann --lambda-max 0   # control run
+    python src/train.py --cache data/cache/<settings> --model cnn_coord --dann --disc-lr-ratio 1
 
 The base model needs features(x) and head with forward(x) == head(features(x)):
     feature extractor = base.features,   regressor = base.head,
@@ -22,9 +23,16 @@ all ReLU units dead during the learning-rate warm-up, then no gradient to recove
   1. LeakyReLU instead of ReLU: a unit always passes some gradient, so it cannot die completely;
   2. LayerNorm on the features before the discriminator: stable inputs while the features change scale
      (only inside the discriminator, the regressor sees the features unchanged);
-  3. its own optimizer: Adam with a constant learning rate (DISC_LR), no OneCycle, no weight decay;
-     the base model keeps AdamW + OneCycle from train.py;
+  3. its own optimizer: Adam without weight decay (learning rate see below); the base model keeps
+     AdamW + OneCycle from train.py;
   4. gradient clipping (CLIP_NORM) for the base model and the discriminator, each separately.
+
+Learning rate of the discriminator: a fixed multiple of the base model's current learning rate,
+disc_lr = --disc-lr-ratio * base_lr (default 0.5), so it follows the OneCycle schedule (warm-up, then
+cosine decay to ~0) and the balance between the two stays the same over training. With a constant
+learning rate the discriminator won again in the last epochs (disc_acc 0.5 -> 0.85-0.89), because
+OneCycle had frozen the feature extractor while the discriminator could still learn: the features
+were never aligned, the discriminator was only kept in check. Now both slow down together.
 """
 import math
 
@@ -33,7 +41,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 DISC_HIDDEN = 128
-DISC_LR = 1e-3      # constant learning rate of the discriminator's own Adam optimizer
+DISC_LR_RATIO = 0.5  # default of --disc-lr-ratio: discriminator lr = ratio * base lr (at every step)
 CLIP_NORM = 5.0     # max. gradient norm per step (base model and discriminator separately)
 
 
@@ -91,6 +99,14 @@ def feature_dim(base, in_shape, device):
     return d
 
 
+def set_disc_lr(opt, opt_d, ratio):
+    """Set the discriminator's learning rate to ratio * the base model's current one; returns it."""
+    lr = ratio * opt.param_groups[0]["lr"]
+    for g in opt_d.param_groups:
+        g["lr"] = lr
+    return lr
+
+
 def dann_lambda(progress, gamma=10.0):
     """0 -> 1 over training (progress 0 -> 1), the schedule from the DANN paper."""
     return 2.0 / (1.0 + math.exp(-gamma * progress)) - 1.0
@@ -103,15 +119,16 @@ def _endless(factory):
 
 
 def train_epoch(model, opt, sched, loss_fn, X, Y, idx, norm, *,
-                opt_d, batches, exp_batches, batch_size, autocast, lambda_max):
+                opt_d, batches, exp_batches, batch_size, autocast, lambda_max, disc_lr_ratio=DISC_LR_RATIO):
     """One pass over the simulation training images. opt/sched: base model (AdamW + OneCycle),
-    opt_d: discriminator (constant learning rate). Returns the epoch means for log.csv:
-    train_loss_std (regression, standardized units), domain_loss, disc_acc, disc_grad_norm
-    (before clipping) and the last lambda."""
+    opt_d: discriminator, learning rate = disc_lr_ratio * the base model's. Returns the epoch means
+    for log.csv: train_loss_std (regression, standardized units), domain_loss, disc_acc,
+    disc_grad_norm (before clipping), the last lambda and the last disc_lr."""
     model.train()
     sums = {"task": 0.0, "domain": 0.0, "acc": 0.0, "gnorm": 0.0}
     n_sim = n_steps = 0
     lambd = 0.0
+    d_lr = set_disc_lr(opt, opt_d, disc_lr_ratio)
     for (x_sim, y_sim), (x_exp, _) in zip(batches(X, Y, idx, batch_size, shuffle=True), _endless(exp_batches)):
         lambd = lambda_max * dann_lambda(sched.last_epoch / sched.total_steps)
         model.grl.lambd = lambd
@@ -134,7 +151,8 @@ def train_epoch(model, opt, sched, loss_fn, X, Y, idx, norm, *,
         gnorm = nn.utils.clip_grad_norm_(model.discriminator.parameters(), CLIP_NORM)
         opt.step()
         opt_d.step()
-        sched.step()                  # base model only; the discriminator's learning rate stays constant
+        sched.step()                  # base model ...
+        d_lr = set_disc_lr(opt, opt_d, disc_lr_ratio)   # ... and the discriminator follows
 
         with torch.no_grad():   # balanced accuracy: mean of the per-domain accuracies
             acc = 0.5 * ((d[:n] < 0).float().mean() + (d[n:] > 0).float().mean())
@@ -145,4 +163,5 @@ def train_epoch(model, opt, sched, loss_fn, X, Y, idx, norm, *,
         n_sim += n
         n_steps += 1
     return {"train_loss_std": sums["task"] / n_sim, "domain_loss": sums["domain"] / n_steps,
-            "disc_acc": sums["acc"] / n_steps, "disc_grad_norm": sums["gnorm"] / n_steps, "lambda": lambd}
+            "disc_acc": sums["acc"] / n_steps, "disc_grad_norm": sums["gnorm"] / n_steps, "lambda": lambd,
+            "disc_lr": d_lr}

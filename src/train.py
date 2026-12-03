@@ -64,6 +64,8 @@ def parse_args():
     ap.add_argument("--limit", type=int, default=0, help="use only N sim images for training and validation")
     ap.add_argument("--dann", action="store_true", help="domain-adversarial training around the model")
     ap.add_argument("--lambda-max", type=float, default=0.1, help="with --dann: peak GRL coefficient (0 = control)")
+    ap.add_argument("--disc-lr-ratio", type=float, default=adversarial.DISC_LR_RATIO,
+                    help="with --dann: discriminator learning rate = ratio * base learning rate (every step)")
     ap.add_argument("--targets", default="XYZ", help="labels used in the loss and the metrics, e.g. Z or XY")
     ap.add_argument("--xy-input", choices=["none", "zero", "true"], default="none",
                     help="X, Y as extra input before the head: true labels (oracle) or zeros (control)")
@@ -215,10 +217,11 @@ def main():
     if a.dann:   # wrap: feature extractor = model.features, regressor = model.head, + discriminator
         feat_dim = adversarial.feature_dim(model, (1, *Xs.shape[1:]), DEVICE)
         model = adversarial.DANN(model, feat_dim).to(DEVICE)
-        dann = {"lambda_max": a.lambda_max, "feature_dim": feat_dim, "discriminator_hidden": adversarial.DISC_HIDDEN,
+        dann = {"lambda_max": a.lambda_max, "disc_lr_ratio": a.disc_lr_ratio, "feature_dim": feat_dim, "discriminator_hidden": adversarial.DISC_HIDDEN,
                 "discriminator_params": sum(p.numel() for p in model.discriminator.parameters()),
                 "discriminator": "LayerNorm -> Linear -> LeakyReLU(0.2) -> Linear",
-                "discriminator_optimizer": f"Adam, constant lr {adversarial.DISC_LR}, no weight decay",
+                "discriminator_optimizer": f"Adam, lr = {a.disc_lr_ratio} x base lr (follows OneCycle), "
+                                           "no weight decay",
                 "clip_norm": adversarial.CLIP_NORM}
     # base model: AdamW + OneCycle (as without DANN); the discriminator gets its own optimizer below
     opt = torch.optim.AdamW((model.base if a.dann else model).parameters(), lr=a.lr, weight_decay=WEIGHT_DECAY)
@@ -233,8 +236,9 @@ def main():
     if a.dann:
         epoch_fn = partial(
             adversarial.train_epoch,
-            opt_d=torch.optim.Adam(model.discriminator.parameters(), lr=adversarial.DISC_LR),
+            opt_d=torch.optim.Adam(model.discriminator.parameters(), lr=a.disc_lr_ratio * a.lr),
             batches=batches, batch_size=BATCH_SIZE, autocast=AUTOCAST, lambda_max=a.lambda_max,
+            disc_lr_ratio=a.disc_lr_ratio,
             exp_batches=lambda: batches(Xe, Ye, adapt, BATCH_SIZE, shuffle=True),
         )
     else:

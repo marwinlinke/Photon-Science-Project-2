@@ -81,8 +81,10 @@ python src/train.py --cache data/cache/<settings> --final                  # + e
   discriminator behind a gradient reversal layer, trained on `exp_adapt` images (labels unused).
   Runs are named `<model>_dann`; `log.csv` gets `domain_loss`, `disc_acc` and `lambda` per epoch
   (domain_loss ≈ 0.69 / disc_acc ≈ 0.5 = domains not separable). `--lambda-max 0` = control run.
-  The discriminator (LayerNorm → Linear → LeakyReLU → Linear) has its own Adam optimizer with a
-  constant learning rate; gradients are clipped. `disc_acc` should stay clearly above 0.5 while
+  The discriminator (LayerNorm → Linear → LeakyReLU → Linear) has its own Adam optimizer; its
+  learning rate is `--disc-lr-ratio` (default 0.5) × the base model's current learning rate, so it
+  follows the OneCycle schedule (logged as `disc_lr`) and cannot win again at the end when the
+  feature extractor is frozen; gradients are clipped. `disc_acc` should stay clearly above 0.5 while
   lambda is small and only drop slowly as lambda rises; a sudden drop to 0.5 means it collapsed.
 - `--targets Z` (or `XY`, ...): loss and all metrics only on these labels (the model keeps 3 outputs,
   the others get no gradient and are not reported). Run name gets `_Z`. The `MSE` of such a run is

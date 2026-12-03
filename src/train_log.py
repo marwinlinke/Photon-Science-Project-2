@@ -5,7 +5,8 @@ Run folder runs/<date-time>_<model>[_<name>]/:
     model.txt     the model as built, layer by layer
     log.csv       one row per epoch: train_loss_std (running, standardized units), train_* (fixed
                   sample of sim_train, evaluated like sim_val -> directly comparable), val_*, exp_*,
-                  with --dann also domain_loss, disc_acc (balanced) and lambda, then lr, seconds
+                  with --dann also domain_loss, disc_acc (balanced), disc_grad_norm, lambda
+                  and disc_lr, then lr, seconds
     loss.png      MSE over epochs (mean, X, Y, Z; with --targets only those) for train / sim_val / exp_adapt, updated every epoch
     best.pt       best checkpoint (lowest sim_val MSE), saved by train.py
     metrics.json  best/last epoch; final R² / MAE / MSE per split incl. AdaBN, each with a
