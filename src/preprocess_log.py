@@ -124,22 +124,33 @@ def summary_from_acc(acc_sim, acc_exp, key, seed=0):
     }
 
 
-def fig_examples(Xs_raw, Xe_raw, Xs, Xe, Ys, Ye, n=4, seed=0):
+def fig_examples(Xs_raw, Xe_raw, Xs, Xe, Ys, Ye, n=4, seed=0, paired=False, ids=None, hist=None):
+    """4 x (n + 1): sim raw / sim preprocessed / exp raw / exp preprocessed examples + pixel histograms.
+    Default: n random sim and n random exp images (unrelated labels).
+    paired=True: the arrays are already matched pairs (column c = sim image c next to exp image c, e.g.
+    nearest label), shown in this order. ids: (sim_ids, exp_ids) for the titles (default: array index).
+    hist: (Xs_raw, Xs, Xe_raw, Xe) to take the pixel histograms from (default: the arrays above)."""
     import matplotlib.pyplot as plt
     r = np.random.default_rng(seed)
-    si, ei = r.choice(len(Xs), n, replace=False), r.choice(len(Xe), n, replace=False)
-    rows = [("sim raw", Xs_raw, si, Ys), ("sim pp", Xs, si, Ys),
-            ("exp raw", Xe_raw, ei, Ye), ("exp pp", Xe, ei, Ye)]
-    fig, ax = plt.subplots(4, n + 1, figsize=(2.8 * (n + 1), 10.5))
-    for k, (nm, X, idx, Y) in enumerate(rows):
+    if paired:
+        si = ei = np.arange(min(n, len(Xs), len(Xe)))
+    else:
+        si, ei = r.choice(len(Xs), n, replace=False), r.choice(len(Xe), n, replace=False)
+    sid, eid = ids if ids is not None else (np.arange(len(Xs)), np.arange(len(Xe)))
+    H = hist if hist is not None else (Xs_raw, Xs, Xe_raw, Xe)
+    rows = [("sim raw", Xs_raw, si, Ys, sid, H[0]), ("sim pp", Xs, si, Ys, sid, H[1]),
+            ("exp raw", Xe_raw, ei, Ye, eid, H[2]), ("exp pp", Xe, ei, Ye, eid, H[3])]
+    fig, ax = plt.subplots(4, len(si) + 1, figsize=(2.8 * (len(si) + 1), 10.5))
+    for k, (nm, X, idx, Y, nid, Xh) in enumerate(rows):
         for c, i in enumerate(idx):
             ax[k, c].imshow(X[i], cmap="inferno", vmin=0, vmax=1)
-            ax[k, c].set_title(f"{nm} #{i}\n{np.array2string(Y[i], precision=2)}", fontsize=8)
+            ax[k, c].set_title(f"{nm} #{nid[i]}\n{np.array2string(Y[i], precision=2)}", fontsize=8)
             ax[k, c].axis("off")
-        flat = X.ravel()
+        n_col = len(si)
+        flat = Xh.ravel()
         flat = flat[r.integers(0, flat.size, min(flat.size, 200_000))]   # sample: fast, same shape
-        ax[k, n].hist(flat, 100, density=True, log=True, color="C0" if "sim" in nm else "C1")
-        ax[k, n].set_title(f"{nm} pixels", fontsize=8)
+        ax[k, n_col].hist(flat, 100, density=True, log=True, color="C0" if "sim" in nm else "C1")
+        ax[k, n_col].set_title(f"{nm} pixels", fontsize=8)
     fig.tight_layout()
     return fig
 

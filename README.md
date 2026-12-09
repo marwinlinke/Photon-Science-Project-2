@@ -86,6 +86,18 @@ python src/train.py --cache data/cache/<settings> --final                  # + e
   follows the OneCycle schedule (logged as `disc_lr`) and cannot win again at the end when the
   feature extractor is frozen; gradients are clipped. `disc_acc` should stay clearly above 0.5 while
   lambda is small and only drop slowly as lambda rises; a sudden drop to 0.5 means it collapsed.
+- `--align swd` (with `--dann`): sliced Wasserstein alignment instead of the discriminator. No
+  discriminator, no gradient reversal: loss = MSE + lambda × SWD between the sim and exp features of each
+  mixed batch (128 random 1D projections, sorted and compared; features standardized with the joint batch
+  mean/std, so shrinking them does not help). Same lambda ramp and `--headstart`; run name `<model>_swd`;
+  `domain_loss` in `log.csv` = SWD (should go down), `disc_acc` empty. The SWD scale differs from the
+  DANN domain loss, so `--lambda-max` needs its own tuning (start with 1).
+- `--headstart N` (default 0, needs `--dann`): head start for the feature extractor. The first N epochs are
+  plain regression on the simulation (no exp batches, no discriminator, no gradient reversal), then the
+  `--epochs` DANN epochs follow (ADDA-style: the discriminator starts on trained features). One OneCycle
+  runs over all N + `--epochs` epochs; the lambda ramp starts with the DANN epochs; the best checkpoint is
+  chosen from the DANN epochs only. The head-start rows in `log.csv` have empty domain columns and
+  lambda 0; `loss.png` marks the switch with a grey dashed line.
 - `--targets Z` (or `XY`, ...): loss and all metrics only on these labels (the model keeps 3 outputs,
   the others get no gradient and are not reported). Run name gets `_Z`. The `MSE` of such a run is
   the mean over its targets only, so compare runs by `R2_Z` / `MSE_Z`.

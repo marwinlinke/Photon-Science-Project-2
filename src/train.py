@@ -8,6 +8,8 @@
 --model <name> imports src/models/<name>.py and calls its build().
 --dann wraps the model for domain-adversarial training (Task 4, see adversarial.py):
     python src/train.py --cache data/cache/<settings> --model cnn_coord --dann --lambda-max 0.3
+    python src/train.py ... --dann --headstart 10    # 10 epochs plain regression first, then DANN
+    python src/train.py ... --dann --align swd --lambda-max 1   # sliced Wasserstein instead of a discriminator
 --targets Z trains (loss) and evaluates only the given labels, e.g. Z alone; the model still has 3
 outputs, the others get no gradient and are not reported.
 --xy-input true|zero gives the model the labels X, Y as extra input (late fusion, see XYInput):
@@ -66,6 +68,12 @@ def parse_args():
     ap.add_argument("--lambda-max", type=float, default=0.1, help="with --dann: peak GRL coefficient (0 = control)")
     ap.add_argument("--disc-lr-ratio", type=float, default=adversarial.DISC_LR_RATIO,
                     help="with --dann: discriminator learning rate = ratio * base learning rate (every step)")
+    ap.add_argument("--align", choices=["disc", "swd"], default="disc",
+                    help="with --dann: disc = discriminator + gradient reversal (DANN), "
+                         "swd = sliced Wasserstein distance between sim and exp features")
+    ap.add_argument("--headstart", type=int, default=0,
+                    help="with --dann: epochs of plain regression (no discriminator) before the DANN "
+                         "epochs; on top of --epochs")
     ap.add_argument("--targets", default="XYZ", help="labels used in the loss and the metrics, e.g. Z or XY")
     ap.add_argument("--xy-input", choices=["none", "zero", "true"], default="none",
                     help="X, Y as extra input before the head: true labels (oracle) or zeros (control)")
@@ -74,6 +82,10 @@ def parse_args():
     if not a.targets or any(c not in log.LABELS for c in a.targets) or len(set(a.targets)) != len(a.targets):
         ap.error(f"--targets must be distinct letters of {log.LABELS}, not {a.targets!r}")
     a.targets = "".join(c for c in log.LABELS if c in a.targets)   # always in X, Y, Z order
+    if a.headstart < 0 or (a.headstart and not a.dann):
+        ap.error("--headstart needs --dann and must be >= 0")
+    if a.align != "disc" and not a.dann:
+        ap.error("--align needs --dann")
     if a.dann and a.xy_input != "none":
         ap.error("--xy-input cannot be combined with --dann")
     return a
@@ -216,35 +228,49 @@ def main():
     dann = None
     if a.dann:   # wrap: feature extractor = model.features, regressor = model.head, + discriminator
         feat_dim = adversarial.feature_dim(model, (1, *Xs.shape[1:]), DEVICE)
-        model = adversarial.DANN(model, feat_dim).to(DEVICE)
-        dann = {"lambda_max": a.lambda_max, "disc_lr_ratio": a.disc_lr_ratio, "feature_dim": feat_dim, "discriminator_hidden": adversarial.DISC_HIDDEN,
+        model = adversarial.DANN(model, feat_dim, discriminator=a.align == "disc").to(DEVICE)
+        dann = {"align": a.align, "lambda_max": a.lambda_max, "feature_dim": feat_dim,
+                "clip_norm": adversarial.CLIP_NORM, "headstart_epochs": a.headstart}
+        if a.align == "disc":
+            dann.update({"disc_lr_ratio": a.disc_lr_ratio, "discriminator_hidden": adversarial.DISC_HIDDEN,
                 "discriminator_params": sum(p.numel() for p in model.discriminator.parameters()),
                 "discriminator": "LayerNorm -> Linear -> LeakyReLU(0.2) -> Linear",
                 "discriminator_optimizer": f"Adam, lr = {a.disc_lr_ratio} x base lr (follows OneCycle), "
-                                           "no weight decay",
-                "clip_norm": adversarial.CLIP_NORM}
+                                           "no weight decay"})
+        else:
+            dann.update({"swd_projections": adversarial.SWD_PROJ,
+                         "swd": "squared sliced W2 on features standardized with the joint batch mean/std"})
     # base model: AdamW + OneCycle (as without DANN); the discriminator gets its own optimizer below
     opt = torch.optim.AdamW((model.base if a.dann else model).parameters(), lr=a.lr, weight_decay=WEIGHT_DECAY)
     steps_per_epoch = (len(train) + BATCH_SIZE - 1) // BATCH_SIZE
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.epochs * steps_per_epoch)
+    n_epochs = a.headstart + a.epochs     # one OneCycle over head start + DANN epochs
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=n_epochs * steps_per_epoch)
     mse = nn.MSELoss()
 
     def loss_fn(pred, target):   # only the --targets columns (all three by default)
         return mse(pred[:, COLS], target[:, COLS])
     n_params = sum(p.numel() for p in model.parameters())
 
-    if a.dann:
+    if a.dann and a.align == "swd":
+        epoch_fn = partial(
+            adversarial.train_epoch_swd,
+            batches=batches, batch_size=BATCH_SIZE, autocast=AUTOCAST, lambda_max=a.lambda_max,
+            start_step=a.headstart * steps_per_epoch,
+            exp_batches=lambda: batches(Xe, Ye, adapt, BATCH_SIZE, shuffle=True),
+        )
+    elif a.dann:
+        opt_d = torch.optim.Adam(model.discriminator.parameters(), lr=a.disc_lr_ratio * a.lr)
         epoch_fn = partial(
             adversarial.train_epoch,
-            opt_d=torch.optim.Adam(model.discriminator.parameters(), lr=a.disc_lr_ratio * a.lr),
+            opt_d=opt_d,
             batches=batches, batch_size=BATCH_SIZE, autocast=AUTOCAST, lambda_max=a.lambda_max,
-            disc_lr_ratio=a.disc_lr_ratio,
+            disc_lr_ratio=a.disc_lr_ratio, start_step=a.headstart * steps_per_epoch,
             exp_batches=lambda: batches(Xe, Ye, adapt, BATCH_SIZE, shuffle=True),
         )
     else:
         epoch_fn = train_epoch
 
-    run_name = (a.model + ("_dann" if a.dann else "") + (f"_xy{a.xy_input}" if XY_INPUT else "")
+    run_name = (a.model + ((f"_{'dann' if a.align == 'disc' else a.align}") if a.dann else "") + (f"_xy{a.xy_input}" if XY_INPUT else "")
                 + (f"_{a.targets}" if a.targets != log.LABELS else ""))
     run = log.new_run(RUNS_DIR, run_name, a.name)
     log.write_config(run, {
@@ -260,7 +286,7 @@ def main():
         "split_sizes": {"sim_train": len(train), "sim_val": len(val),
                         "exp_adapt": len(adapt), "exp_test": len(s["exp_test"])},
     }, model)
-    print(f"model {a.model}{' + DANN (lambda_max ' + str(a.lambda_max) + ')' if a.dann else ''}"
+    print(f"model {a.model}{(' + ' + ('DANN' if a.align == 'disc' else 'SWD') + ' (lambda_max ' + str(a.lambda_max) + ')') if a.dann else ''}"
           f"{' + XY input (' + a.xy_input + ')' if XY_INPUT else ''}, targets {a.targets}: "
           f"{n_params / 1e6:.2f}M params on {DEVICE} -> {run}")
 
@@ -268,21 +294,26 @@ def main():
     train_eval = train[torch.randperm(len(train), generator=torch.Generator().manual_seed(0))[:TRAIN_EVAL_SIZE]]
     y_train_eval, y_val, y_adapt = labels(Ys, train_eval), labels(Ys, val), labels(Ye, adapt)
     best, best_ep, rows = float("inf"), 0, []
-    for ep in range(1, a.epochs + 1):
+    nan = float("nan")
+    for ep in range(1, n_epochs + 1):
         t0 = time.time()
-        out = epoch_fn(model, opt, sched, loss_fn, Xs, Ys, train, norm)
+        if ep <= a.headstart:   # head start: plain regression of the base model, no discriminator
+            out = {"train_loss_std": train_epoch(model.base, opt, sched, loss_fn, Xs, Ys, train, norm),
+                   "domain_loss": nan, "disc_acc": nan, "disc_grad_norm": nan, "lambda": 0.0, "disc_lr": 0.0}
+        else:
+            out = epoch_fn(model, opt, sched, loss_fn, Xs, Ys, train, norm)
         extra = out if isinstance(out, dict) else {"train_loss_std": out}   # DANN: + domain_loss, disc_acc, lambda
         train_loss = extra.pop("train_loss_std")
         mt = log.metrics(predict(model, Xs, Ys, train_eval, norm), y_train_eval)
         mv = log.metrics(predict(model, Xs, Ys, val, norm), y_val)
         me = log.metrics(predict(model, Xe, Ye, adapt, norm), y_adapt)
 
-        is_best = mv["MSE"] < best
+        is_best = ep > a.headstart and mv["MSE"] < best   # checkpoint only from the DANN epochs
         if is_best:
             best, best_ep = mv["MSE"], ep
             torch.save(model.state_dict(), run / "best.pt")
         rows.append(log.epoch_row(ep, train_loss, mt, mv, me, sched.get_last_lr()[0], time.time() - t0, extra))
-        log.log_epoch(run, rows, best_ep, is_best)
+        log.log_epoch(run, rows, best_ep, is_best, dann_start=a.headstart)
 
     # ---- final evaluation with the best checkpoint
     model.load_state_dict(torch.load(run / "best.pt", map_location=DEVICE))
@@ -293,7 +324,7 @@ def main():
         evals += [(f"{k}_adabn", ada, Xe, Ye, s[k]) for k in exp_splits]
 
     y_mean = norm[0].cpu().numpy()[COLS]   # baseline: always predict the training mean
-    results = {"best_epoch": best_ep, "last_epoch": a.epochs, "splits": {}}
+    results = {"best_epoch": best_ep, "last_epoch": n_epochs, "headstart_epochs": a.headstart, "splits": {}}
     for name, m, X, Y, idx in evals:
         pred, true = predict(m, X, Y, idx, norm), labels(Y, idx)
         results["splits"][name] = {**log.metrics(pred, true), "baseline": log.baseline(y_mean, true)}

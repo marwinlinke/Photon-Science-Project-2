@@ -79,6 +79,24 @@ def _(exp_path, h5py, mo, n_blocks, np, read_subset, sim_path):
 
 
 @app.cell
+def _(h5py, mo, np, sim_path):
+    # label matching (as in match_video.py): ALL sim labels in a KD-tree, so every exp image gets the sim
+    # image with the closest (X, Y, Z) from the whole file; only the few matched images are read later
+    from scipy.spatial import cKDTree
+    with mo.status.spinner("sim labels for label matching ..."):
+        with h5py.File(sim_path.value, "r") as _f:
+            sim_tree = cKDTree(_f["Y"][:].astype(np.float32))
+
+    def read_sim(idx):
+        """Raw sim images + labels for the given indices (h5py needs sorted, unique indices)."""
+        u, inv = np.unique(idx, return_inverse=True)
+        with h5py.File(sim_path.value, "r") as f:
+            return f["X"][u].astype(np.float32)[inv], f["Y"][u].astype(np.float32)[inv]
+
+    return read_sim, sim_tree
+
+
+@app.cell
 def _(mo):
     mo.md("""
     ## Data overview (raw data)
@@ -87,12 +105,46 @@ def _(mo):
     gradient and no zeros; exp labels lie inside the sim range; X/Y are a scan grid, Z has 3 main levels.
     Z changes mainly contrast, fine structure and sharpness, hardly the position (comparison below).
     The image comparison (mean images, profiles, total intensity, PCA) is further down, original vs. preprocessed.
+
+    **Label range**: keep only images whose X, Y and Z lie inside the ranges (sim and exp alike). The
+    table, the label plots, the live preview, the examples and the metrics below then use only these images.
+    Not affected: the background template (always all exp images), the Z comparison (needs the full
+    exp scan) and *Write to cache* (always the complete files).
     """)
     return
 
 
 @app.cell
-def _(Xe_raw, Xs_raw, Ye, Ys, mo, np):
+def _(Ye, Ys, mo, np):
+    def _rs(j, c):
+        lo = float(np.floor(min(Ys[:, j].min(), Ye[:, j].min()) * 100) / 100)
+        hi = float(np.ceil(max(Ys[:, j].max(), Ye[:, j].max()) * 100) / 100)
+        return mo.ui.range_slider(lo, hi, step=0.005, value=[lo, hi], label=f"{c} range",
+                                  show_value=True, debounce=True, full_width=True)
+    x_rng, y_rng, z_rng = _rs(0, "X"), _rs(1, "Y"), _rs(2, "Z")
+    mo.vstack([x_rng, y_rng, z_rng])
+    return x_rng, y_rng, z_rng
+
+
+@app.cell
+def _(Xe_raw, Xs_raw, Ye, Ys, mo, np, x_rng, y_rng, z_rng):
+    # label crop: boolean masks over the loaded sim subset and all exp images
+    label_box = np.array([x_rng.value, y_rng.value, z_rng.value], dtype=np.float32)   # (3, 2): lo, hi per label
+
+    def _inside(Y):
+        return np.all((Y >= label_box[:, 0] - 1e-6) & (Y <= label_box[:, 1] + 1e-6), axis=1)
+
+    s_idx, e_idx = np.flatnonzero(_inside(Ys)), np.flatnonzero(_inside(Ye))   # indices into Xs_raw / Xe_raw
+    mo.stop(len(s_idx) < 10 or len(e_idx) < 10,
+            mo.md(f"**Label range too narrow:** {len(s_idx)} sim / {len(e_idx)} exp images left (need ≥ 10 each)."))
+    Xs_c, Ys_c, Xe_c, Ye_c = Xs_raw[s_idx], Ys[s_idx], Xe_raw[e_idx], Ye[e_idx]
+    mo.md(f"label range keeps **{len(s_idx)} / {len(Ys)} sim** ({len(s_idx) / len(Ys):.0%}) and "
+          f"**{len(e_idx)} / {len(Ye)} exp** ({len(e_idx) / len(Ye):.0%}) images")
+    return Xe_c, Xs_c, Ye_c, Ys_c, e_idx, label_box, s_idx
+
+
+@app.cell
+def _(Xe_c, Xe_raw, Xs_c, Xs_raw, Ye, Ye_c, Ys, Ys_c, mo, np):
     def _summ(name, X, Y):
         flat = X.reshape(len(X), -1)
         return {
@@ -105,24 +157,52 @@ def _(Xe_raw, Xs_raw, Ye, Ys, mo, np):
             **{f"{c} range": f"{Y[:, j].min():.3f} – {Y[:, j].max():.3f}" for j, c in enumerate("XYZ")},
             **{f"{c} unique": int(len(np.unique(Y[:, j]))) for j, c in enumerate("XYZ")},
         }
-    mo.ui.table([_summ("sim (subset)", Xs_raw, Ys), _summ("exp", Xe_raw, Ye)], selection=None)
+    _rows = [_summ("sim (subset)", Xs_raw, Ys), _summ("exp", Xe_raw, Ye)]
+    if len(Ys_c) < len(Ys) or len(Ye_c) < len(Ye):
+        _rows += [_summ("sim, label range", Xs_c, Ys_c), _summ("exp, label range", Xe_c, Ye_c)]
+    mo.ui.table(_rows, selection=None)
     return
 
 
 @app.cell
-def _(Ye, Ys, np, plt):
-    _fig, _ax = plt.subplots(1, 5, figsize=(22, 3.6))
+def _(Xe_c, Xs_c, Ye, Ye_c, Ys, Ys_c, label_box, np, plt):
+    # top: labels inside the range in colour, removed ones in grey, range as dashed lines / box
+    # bottom: mean raw images of the kept sim and exp images (what the network would see on average)
+    _cut = len(Ys_c) < len(Ys) or len(Ye_c) < len(Ye)
+    _fig, _ax = plt.subplots(2, 5, figsize=(22, 7.6), gridspec_kw={"height_ratios": [1, 1.15]})
     for _j, _c in enumerate("XYZ"):
+        _a = _ax[0, _j]
         _b = np.histogram_bin_edges(np.r_[Ys[:, _j], Ye[:, _j]], 50)
-        _ax[_j].hist(Ys[:, _j], _b, density=True, alpha=.6, label="sim")
-        _ax[_j].hist(Ye[:, _j], _b, density=True, alpha=.6, label="exp")
-        _ax[_j].set_title(f"label {_c}"); _ax[_j].legend(fontsize=7)
-    _ax[3].scatter(Ys[:, 0], Ys[:, 1], s=1, alpha=.3, label="sim")
-    _ax[3].scatter(Ye[:, 0], Ye[:, 1], s=4, c="C1", label="exp")
-    _ax[3].set_xlabel("X"); _ax[3].set_ylabel("Y"); _ax[3].set_title("X–Y: exp is a scan grid"); _ax[3].legend(fontsize=7)
-    _ax[4].scatter(Ys[:, 0], Ys[:, 2], s=1, alpha=.3, label="sim")
-    _ax[4].scatter(Ye[:, 0], Ye[:, 2], s=4, c="C1", label="exp")
-    _ax[4].set_xlabel("X"); _ax[4].set_ylabel("Z"); _ax[4].set_title("X–Z: exp has ~3 Z levels"); _ax[4].legend(fontsize=7)
+        if _cut:   # full data as outline, for comparison
+            _a.hist(Ys[:, _j], _b, histtype="step", color="0.6", weights=np.full(len(Ys), 1 / len(Ys)))
+            _a.hist(Ye[:, _j], _b, histtype="step", color="0.3", weights=np.full(len(Ye), 1 / len(Ye)))
+        _a.hist(Ys_c[:, _j], _b, alpha=.6, label="sim", weights=np.full(len(Ys_c), 1 / len(Ys)))
+        _a.hist(Ye_c[:, _j], _b, alpha=.6, label="exp", weights=np.full(len(Ye_c), 1 / len(Ye)))
+        for _v in label_box[_j]:
+            _a.axvline(_v, color="k", ls="--", lw=.8)
+        _a.set_title(f"label {_c}" + (" (outline: before cropping)" if _cut else "")); _a.legend(fontsize=7)
+        _a.set_ylabel("share of loaded images", fontsize=8)
+    for _a, (_k, _l, _t) in zip(_ax[0, 3:], [(0, 1, "X–Y: exp is a scan grid"), (0, 2, "X–Z: exp has ~3 Z levels")]):
+        if _cut:
+            _a.scatter(Ys[:, _k], Ys[:, _l], s=1, c="0.85", label="removed")
+            _a.scatter(Ye[:, _k], Ye[:, _l], s=4, c="0.6")
+        _a.scatter(Ys_c[:, _k], Ys_c[:, _l], s=1, alpha=.3, label="sim")
+        _a.scatter(Ye_c[:, _k], Ye_c[:, _l], s=4, c="C1", label="exp")
+        (_x0, _x1), (_y0, _y1) = label_box[_k], label_box[_l]
+        _a.plot([_x0, _x1, _x1, _x0, _x0], [_y0, _y0, _y1, _y1, _y0], "k--", lw=.8)
+        _a.set_xlabel("XYZ"[_k]); _a.set_ylabel("XYZ"[_l]); _a.set_title(_t); _a.legend(fontsize=7, markerscale=3)
+    _ms, _me = Xs_c.mean(0), Xe_c.mean(0)
+    for _a, _im, _t in [(_ax[1, 0], _ms, f"sim mean ({len(Xs_c)} images)"), (_ax[1, 1], _me, f"exp mean ({len(Xe_c)} images)")]:
+        _a.imshow(_im, cmap="inferno"); _a.set_title(_t, fontsize=9); _a.axis("off")
+    _sn, _en = _ms / (_ms.max() + 1e-9), _me / (_me.max() + 1e-9)
+    _m = np.abs(_en - _sn).max() + 1e-9
+    _ax[1, 2].imshow(_en - _sn, cmap="RdBu_r", vmin=-_m, vmax=_m)
+    _ax[1, 2].set_title("exp − sim (each mean scaled to max 1)", fontsize=9); _ax[1, 2].axis("off")
+    _ax[1, 3].plot(_sn.mean(1), label="sim"); _ax[1, 3].plot(_en.mean(1), label="exp")
+    _ax[1, 3].set_title("row profile of the means (top → bottom)", fontsize=9); _ax[1, 3].legend(fontsize=7)
+    _ax[1, 4].plot(_sn.mean(0), label="sim"); _ax[1, 4].plot(_en.mean(0), label="exp")
+    _ax[1, 4].set_title("column profile of the means (left → right)", fontsize=9); _ax[1, 4].legend(fontsize=7)
+    _fig.suptitle("labels and mean raw images" + (" after label cropping" if _cut else " (no label cropping)"), y=1.0)
     _fig.tight_layout()
     _fig
     return
@@ -345,13 +425,13 @@ def _(
 
 
 @app.cell
-def _(Xe_raw, Xs_raw, Ye, Ys, n_live, np):
+def _(Xe_c, Xs_c, Ye_c, Ys_c, n_live, np):
     # small random sample for the live preview, so slider changes stay fast;
-    # the metrics below use the whole loaded sample
+    # the metrics below use the whole loaded sample (both inside the label range)
     _r = np.random.default_rng(0)
-    _si = np.sort(_r.choice(len(Xs_raw), min(n_live.value, len(Xs_raw)), replace=False))
-    _ei = np.sort(_r.choice(len(Xe_raw), min(n_live.value, len(Xe_raw)), replace=False))
-    Xs_live_raw, Ys_live, Xe_live_raw, Ye_live = Xs_raw[_si], Ys[_si], Xe_raw[_ei], Ye[_ei]
+    _si = np.sort(_r.choice(len(Xs_c), min(n_live.value, len(Xs_c)), replace=False))
+    _ei = np.sort(_r.choice(len(Xe_c), min(n_live.value, len(Xe_c)), replace=False))
+    Xs_live_raw, Ys_live, Xe_live_raw, Ye_live = Xs_c[_si], Ys_c[_si], Xe_c[_ei], Ye_c[_ei]
     return Xe_live_raw, Xs_live_raw, Ye_live, Ys_live
 
 
@@ -377,23 +457,49 @@ def _(Xe_live_raw, Xs_live_raw, bg, mo, np, p, preprocess):
 def _(mo):
     seed = mo.ui.number(0, 9999, value=0, label="example seed", debounce=True)
     n_ex = mo.ui.slider(2, 6, value=4, label="examples", show_value=True, debounce=True)
-    mo.hstack([seed, n_ex], justify="start")
-    return n_ex, seed
+    pairing = mo.ui.dropdown(["matched labels", "random"], value="matched labels", label="sim examples")
+    mo.hstack([seed, n_ex, pairing], justify="start")
+    return n_ex, pairing, seed
 
 
 @app.cell
 def _(
     Xe,
     Xe_live_raw,
+    Xe_raw,
     Xs,
     Xs_live_raw,
+    Ye,
     Ye_live,
     Ys_live,
+    bg,
+    e_idx,
     fig_examples,
+    mo,
     n_ex,
+    np,
+    p,
+    pairing,
+    preprocess,
+    read_sim,
     seed,
+    sim_tree,
 ):
-    fig_examples(Xs_live_raw, Xe_live_raw, Xs, Xe, Ys_live, Ye_live, n=n_ex.value, seed=int(seed.value))
+    if pairing.value == "random":
+        _out = fig_examples(Xs_live_raw, Xe_live_raw, Xs, Xe, Ys_live, Ye_live, n=n_ex.value, seed=int(seed.value))
+    else:
+        # n random exp images (all of exp.h5 inside the label range), each with the sim image whose label is closest
+        _ei = np.random.default_rng(int(seed.value)).choice(e_idx, min(n_ex.value, len(e_idx)), replace=False)
+        _dist, _si = sim_tree.query(Ye[_ei])
+        _Xs_m_raw, _Ys_m = read_sim(_si)
+        _Xs_m, _Xe_m = preprocess(_Xs_m_raw, p, sim=True), preprocess(Xe_raw[_ei], p, bg)
+        _fig = fig_examples(_Xs_m_raw, Xe_raw[_ei], _Xs_m, _Xe_m, _Ys_m, Ye[_ei], n=n_ex.value,
+                            paired=True, ids=(_si, _ei), hist=(Xs_live_raw, Xs, Xe_live_raw, Xe))
+        _out = mo.vstack([
+            mo.md(f"Each column: an exp image and the sim image with the **closest label** (whole sim file; "
+                  f"label distance {', '.join(f'{d:.3f}' for d in _dist)}). Histograms: live preview sample."),
+            _fig])
+    _out
     return
 
 
@@ -508,8 +614,8 @@ def _(domain_gap, np):
         # steps in these curves, which tree models read much better than raw-pixel PCA
         return np.c_[X.mean(2), X.mean(1)]
 
-    def evaluate(Xs, Ys, Xe, Ye, kind, repeats, block=128):
-        blocks = np.arange(len(Xs)) // block
+    def evaluate(Xs, Ys, Xe, Ye, kind, repeats, blocks):
+        """blocks: 128-block id of every sim image (from its index in the loaded subset)."""
         ub = np.unique(blocks)
         res = {"domain_AUC": []}
         for c in "XYZ":
@@ -543,30 +649,35 @@ def _(domain_gap, np):
 
 @app.cell
 def _(
-    Xe_raw,
-    Xs_raw,
+    Xe_c,
+    Xs_c,
     Ye,
+    Ye_c,
     Ys,
+    Ys_c,
     bg,
     evaluate,
     feat_kind,
     get_log,
     json,
+    label_box,
     mo,
     name,
     p,
     preprocess,
     repeats,
     run,
+    s_idx,
     set_log,
 ):
     mo.stop(not run.value, mo.md("_Click **Compute metrics** to evaluate the current settings._"))
 
     # metrics use the whole loaded sample (not the small live preview); processed only on click
     with mo.status.spinner("preprocessing the loaded sample ..."):
-        _Xs, _Xe = preprocess(Xs_raw, p, sim=True), preprocess(Xe_raw, p, bg)
+        _Xs, _Xe = preprocess(Xs_c, p, sim=True), preprocess(Xe_c, p, bg)
     with mo.status.spinner(f"{repeats.value} repeats: domain gap + regression ..."):
-        _m = evaluate(_Xs, Ys, _Xe, Ye, feat_kind.value, repeats.value)
+        # block ids from the position in the loaded subset (read in blocks of 128), also after label cropping
+        _m = evaluate(_Xs, Ys_c, _Xe, Ye_c, feat_kind.value, repeats.value, blocks=s_idx // 128)
 
     # which settings differ from the previous logged run?
     _prev = get_log()[-1]["_params"] if get_log() else None
@@ -577,7 +688,10 @@ def _(
         _changed = ", ".join(f"{k}: {_pp.get(k)} → {v}" for k, v in p.items()
                              if json.dumps(_pp.get(k)) != json.dumps(list(v) if isinstance(v, tuple) else v)) or "(nothing)"
 
-    _row = {"changed vs previous": _changed, "features": feat_kind.value, "repeats": repeats.value}
+    _box = "full" if len(Ys_c) == len(Ys) and len(Ye_c) == len(Ye) else \
+        " ".join(f"{c} {lo:g}–{hi:g}" for c, (lo, hi) in zip("XYZ", label_box))
+    _row = {"changed vs previous": _changed, "label range": _box, "images sim / exp": f"{len(Ys_c)} / {len(Ye_c)}",
+            "features": feat_kind.value, "repeats": repeats.value}
     for _k, (_mu, _sd) in _m.items():
         _row[_k] = f"{_mu:.3f} ± {_sd:.3f}"
     _row["name"] = name

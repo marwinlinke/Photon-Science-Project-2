@@ -6,7 +6,8 @@ Run folder runs/<date-time>_<model>[_<name>]/:
     log.csv       one row per epoch: train_loss_std (running, standardized units), train_* (fixed
                   sample of sim_train, evaluated like sim_val -> directly comparable), val_*, exp_*,
                   with --dann also domain_loss, disc_acc (balanced), disc_grad_norm, lambda
-                  and disc_lr, then lr, seconds
+                  and disc_lr, then lr, seconds; --headstart epochs are the first rows (domain_loss,
+                  disc_acc, disc_grad_norm empty, lambda 0)
     loss.png      MSE over epochs (mean, X, Y, Z; with --targets only those) for train / sim_val / exp_adapt, updated every epoch
     best.pt       best checkpoint (lowest sim_val MSE), saved by train.py
     metrics.json  best/last epoch; final R² / MAE / MSE per split incl. AdaBN, each with a
@@ -68,12 +69,12 @@ def epoch_row(ep, train_loss, mt, mv, me, lr, seconds, extra=None):
             "lr": lr, "seconds": seconds}
 
 
-def log_epoch(run, rows, best_ep, is_best):
+def log_epoch(run, rows, best_ep, is_best, dann_start=0):
     """Rewrite log.csv and loss.png with all rows so far, print one line for the last epoch."""
     with open(run / "log.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]), lineterminator="\n")
         w.writeheader(); w.writerows(rows)
-    plot_losses(rows, best_ep, run / "loss.png")
+    plot_losses(rows, best_ep, run / "loss.png", dann_start)
     r = rows[-1]
     r2 = lambda split: "/".join(f"{r[f'{split}_R2_{c}']:.3f}" for c in TARGETS)
     print(f"ep {r['epoch']:3d} | train MSE {r['train_MSE']:.5f} | val MSE {r['val_MSE']:.5f} "
@@ -121,8 +122,9 @@ def scatter(pred, true, title, path):
     fig.tight_layout(); fig.savefig(path, dpi=110); plt.close(fig)
 
 
-def plot_losses(rows, best_ep, path):
-    """1 x 4: MSE over epochs (mean, X, Y, Z) for train / sim_val / exp_adapt; dotted line = best epoch.
+def plot_losses(rows, best_ep, path, dann_start=0):
+    """1 x 4: MSE over epochs (mean, X, Y, Z) for train / sim_val / exp_adapt; dotted line = best epoch,
+    grey dashed line = end of the --headstart (dann_start > 0).
     With fewer TARGETS only those (+ mean if more than one)."""
     matplotlib, plt = _plt()
     ep = [r["epoch"] for r in rows]
@@ -135,6 +137,8 @@ def plot_losses(rows, best_ep, path):
             a.plot(ep, [r[f"{split}_{key}"] for r in rows], marker=".", label=label)
         if best_ep:
             a.axvline(best_ep, color="k", ls=":", lw=1)
+        if dann_start:
+            a.axvline(dann_start + 0.5, color="grey", ls="--", lw=1)
         a.set_yscale("log"); a.set_xlabel("epoch"); a.set_title(f"MSE {title}")
         a.xaxis.set_major_locator(matplotlib.ticker.MaxNLocator(integer=True))
     ax[0].set_ylabel("MSE (label units)"); ax[0].legend(fontsize=8)
