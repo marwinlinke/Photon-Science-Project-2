@@ -13,7 +13,9 @@ CoordConv: two extra input channels with the x and y coordinate of each pixel (-
 respond differently depending on where they are in the image. The labels are mostly encoded in the
 position and shape of the spot, so both CoordConv and the flattened grid keep that information.
 Switches in CONFIG for ablations: coord on/off, head "flatten"/"avgpool", channel widths, dropout.
-The input size is fixed in CONFIG ("in_size", must be divisible by 16).
+The input size comes from the cache: train.py calls build(in_shape=(H, W)), so cropped caches
+(e.g. 118 x 128) work too. Sizes not divisible by 16 are fine (pooling rounds down: 118 -> 7 rows
+in the 8x8 grid). CONFIG["in_size"] (128) is only the default when build() gets no shape.
 """
 import torch
 import torch.nn as nn
@@ -27,14 +29,14 @@ class CNNCoord(nn.Module):
     def __init__(self, in_size=128, coord=True, channels=(32, 64, 128, 128), head="flatten",
                  reduce=32, hidden=(256, 64), dropout=0.2):
         super().__init__()
-        if in_size % 16:
-            raise ValueError(f"in_size must be divisible by 16 (4 x pooling by 2), not {in_size}")
+        H, W = (in_size, in_size) if isinstance(in_size, int) else tuple(in_size)
+        if min(H, W) < 16:
+            raise ValueError(f"input must be at least 16 x 16 (4 x pooling by 2), not {H} x {W}")
         if head not in ("flatten", "avgpool"):
             raise ValueError(f"head must be 'flatten' or 'avgpool', not {head!r}")
         self.coord = coord
         if coord:   # (1, 2, H, W): x varies along the columns, y along the rows; moves with .to(device)
-            lin = torch.linspace(-1, 1, in_size)
-            yy, xx = torch.meshgrid(lin, lin, indexing="ij")
+            yy, xx = torch.meshgrid(torch.linspace(-1, 1, H), torch.linspace(-1, 1, W), indexing="ij")
             self.register_buffer("coords", torch.stack([xx, yy])[None], persistent=False)
 
         c0, c1, c2, c3 = channels
@@ -43,7 +45,10 @@ class CNNCoord(nn.Module):
             layers += conv_bn_relu(c_in, c_out, 3) + conv_bn_relu(c_out, c_out, 3) + [nn.MaxPool2d(2)]
         if head == "flatten":
             layers += conv_bn_relu(c3, reduce, 1) + [nn.Flatten()]
-            d = reduce * (in_size // 16) ** 2
+            h, w = H, W
+            for _ in range(4):                       # AvgPool + 3 MaxPool, each rounds down
+                h, w = h // 2, w // 2
+            d = reduce * h * w                       # 128 x 128 -> 32 * 8 * 8 = 2048 as before
         else:
             layers += [nn.AdaptiveAvgPool2d(1), nn.Flatten()]
             d = c3
@@ -70,5 +75,9 @@ CONFIG = dict(in_size=128, coord=True, channels=(32, 64, 128, 128), head="flatte
               reduce=32, hidden=(256, 64), dropout=0.2)
 
 
-def build():
+def build(in_shape=None):
+    """in_shape = (H, W) of the cache images (passed by train.py); None = CONFIG["in_size"].
+    The size actually used is written into CONFIG, so config.json logs it."""
+    if in_shape is not None:
+        CONFIG["in_size"] = list(in_shape)
     return CNNCoord(**CONFIG)

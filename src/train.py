@@ -28,6 +28,7 @@ import contextlib
 from functools import partial
 import copy
 import importlib
+import inspect
 import time
 from pathlib import Path
 
@@ -219,7 +220,11 @@ def main():
 
     # ---- model, optimiser, target standardization
     module = importlib.import_module(f"models.{a.model}")
-    model = module.build().to(DEVICE)
+    # models whose build() takes in_shape get the image size of the cache (e.g. 118 x 128 after a crop)
+    if "in_shape" in inspect.signature(module.build).parameters:
+        model = module.build(in_shape=tuple(Xs.shape[1:])).to(DEVICE)
+    else:
+        model = module.build().to(DEVICE)
     y_train = Ys[train.to(Ys.device)].to(DEVICE)
     norm = (y_train.mean(0), y_train.std(0))          # sim_train only
     if XY_INPUT:   # wrap: features of the image + X, Y -> new head
